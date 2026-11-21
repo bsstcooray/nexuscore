@@ -173,6 +173,28 @@ async def run_cdp():
             print(f"Client Redirection: Active View Projects={client_view_active}, Name={client_header_name}, Role={client_header_role}, Telemetry Restricted={telemetry_hidden}")
             await take_screenshot("dashboard-04-client-view.png")
 
+            # --- STEP 8: Test Additional Enriched Views (Smart Assign, Database, Security Audit) ---
+            print("\n--- STEP 8: Testing Additional Views ---")
+            await eval_js("window.logoutUser();")
+            await asyncio.sleep(0.6)
+            await eval_js("window.quickFillAndLogin('kavindu', 'Password123!');")
+            await asyncio.sleep(1.8)
+
+            print("Navigating to Smart Assignee Engine...")
+            await eval_js("document.querySelector('.nav-item[data-target=\"view-smart-assign\"]').click();")
+            await asyncio.sleep(1.0)
+            await take_screenshot("dashboard-05-smart-assign.png")
+
+            print("Navigating to Database Architecture View...")
+            await eval_js("document.querySelector('.nav-item[data-target=\"view-database\"]').click();")
+            await asyncio.sleep(1.0)
+            await take_screenshot("dashboard-06-database-architecture.png")
+
+            print("Navigating to Cryptographic Security Audit Ledger...")
+            await eval_js("document.querySelector('.nav-item[data-target=\"view-security-audit\"]').click();")
+            await asyncio.sleep(1.0)
+            await take_screenshot("dashboard-07-security-audit.png")
+
             print("\nALL VERIFICATION TESTS COMPLETED SUCCESSFULLY!")
 
     finally:
