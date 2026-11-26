@@ -474,3 +474,59 @@ BEGIN
     END LOOP;
 END;
 $$;
+
+
+-- ============================================================================
+-- SECTION 2: MATERIALIZED VIEWS & CONCURRENT REFRESH PROCEDURES
+-- Optimized High-Speed Analytical Caching for Dashboards
+-- ============================================================================
+
+-- 1. mv_sprint_burndown: Real-time velocity and sprint completion aggregation
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_sprint_burndown AS
+SELECT 
+    t.project_id,
+    p.code AS project_code,
+    p.name AS project_name,
+    t.sprint_number,
+    COUNT(t.task_id) AS total_tasks,
+    COUNT(CASE WHEN t.status = 'completed' THEN 1 END) AS completed_tasks,
+    ROUND(SUM(t.estimated_hours)::NUMERIC, 2) AS total_estimated_hours,
+    ROUND(SUM(COALESCE(t.actual_hours, 0))::NUMERIC, 2) AS total_actual_hours,
+    ROUND(
+        (COUNT(CASE WHEN t.status = 'completed' THEN 1 END)::NUMERIC / NULLIF(COUNT(t.task_id), 0)) * 100.0, 
+        1
+    ) AS completion_percentage,
+    CURRENT_TIMESTAMP AS last_refreshed_at
+FROM TASK t
+JOIN PROJECT p ON t.project_id = p.project_id
+GROUP BY t.project_id, p.code, p.name, t.sprint_number;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mv_sprint_burndown_unique ON mv_sprint_burndown(project_id, sprint_number);
+
+-- 2. mv_client_project_summary: Executive delivery and financial snapshot
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_client_project_summary AS
+SELECT 
+    c.client_id,
+    c.company_name,
+    c.billing_tier,
+    COUNT(p.project_id) AS total_projects,
+    COUNT(CASE WHEN p.status = 'active' THEN 1 END) AS active_projects,
+    ROUND(SUM(p.budget_allocated)::NUMERIC, 2) AS total_allocated_budget,
+    ROUND(SUM(p.budget_spent)::NUMERIC, 2) AS total_spent_budget,
+    ROUND(AVG(p.health_score)::NUMERIC, 1) AS avg_health_score,
+    CURRENT_TIMESTAMP AS last_refreshed_at
+FROM CLIENT c
+LEFT JOIN PROJECT p ON c.client_id = p.client_id
+GROUP BY c.client_id, c.company_name, c.billing_tier;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mv_client_project_summary_unique ON mv_client_project_summary(client_id);
+
+-- 3. Procedure to refresh all Materialized Views concurrently without table locks
+CREATE OR REPLACE PROCEDURE sp_refresh_all_materialized_views()
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    REFRESH MATERIALIZED VIEW CONCURRENTLY mv_sprint_burndown;
+    REFRESH MATERIALIZED VIEW CONCURRENTLY mv_client_project_summary;
+END;
+$$;

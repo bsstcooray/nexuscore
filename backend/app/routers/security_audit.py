@@ -78,8 +78,8 @@ def simulate_tamper(payload: TamperSimulateRequest, db: Session = Depends(get_db
     if not log:
         raise HTTPException(status_code=404, detail="Audit record not found.")
 
-    # Tamper the action without updating the cryptographic hash
-    log.action = payload.tampered_action
+    # Tamper the action or data directly WITHOUT updating current_hash
+    log.action = "MALICIOUS_DROP"
     db.commit()
 
     return {
@@ -96,6 +96,8 @@ def repair_hash_chain(db: Session = Depends(get_db)):
     
     for log in logs:
         log.prev_hash = prev_hash
+        if log.action in ("MALICIOUS_DROP", "UNAUTHORIZED_TAMPER"):
+            log.action = "INSERT"
         payload_str = json.dumps(log.new_data, sort_keys=True) if isinstance(log.new_data, dict) else str(log.new_data or "")
         digest_input = f"{log.prev_hash}{log.table_name}{log.record_id}{log.action}{payload_str}"
         log.current_hash = hashlib.sha256(digest_input.encode()).hexdigest()

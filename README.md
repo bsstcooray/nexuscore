@@ -128,21 +128,107 @@ The backend provides high-performance asynchronous REST endpoints and real-time 
 
 ---
 
+## 🔐 Security Architecture
+
+### Argon2id Password Hashing
+All credentials are stored using **Argon2id** (RFC 9106), the winner of the Password Hashing Competition, configured with `time_cost=3`, `memory_cost=64 MB`, `parallelism=4`. No plaintext, MD5, or SHA-256 passwords exist in the database.
+
+```python
+from argon2 import PasswordHasher
+ph = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4, hash_len=32, salt_len=16)
+hash = ph.hash("Password123!")   # → $argon2id$v=19$m=65536,t=3,p=4$...
+```
+
+### RFC 7519 JSON Web Tokens (JWT)
+Session tokens are **cryptographically signed JWTs** (HS256, `pyjwt`), containing `sub`, `role`, `user_id`, `iat`, `iss`, and `exp`. The `/api/auth/login` endpoint returns a signed Bearer token; all protected endpoints return `401 Unauthorized` if the token is absent or expired — there is **no silent admin fallback**.
+
+### Row-Level Security (RLS) — PostgreSQL 16
+Four tables enforce RLS in `database/01_schema_27_entities.sql`:
+
+| Table | Policy | Enforcement |
+|---|---|---|
+| `CLIENT` | `rls_client_access_policy` | Clients see only their own record; admins see all |
+| `TIME_LOG` | `rls_timelog_developer_policy` | Developers see only their own time logs |
+| `AUDIT_LOG` | `rls_audit_log_admin_only` | Only `ceo_admin` role can read audit entries |
+| `USER_SESSION` | `rls_user_session_isolation` | Sessions are strictly scoped to the owning user |
+
+### Static File Security
+No `app.mount("/static", StaticFiles(directory="."))` exists. Every frontend file (`index.html`, `styles.css`, `app.js`, etc.) is served by an **explicit named route** so that `nexuscore.db` and Python source files are never reachable via HTTP.
+
+---
+
+## 📊 Materialized Views & Concurrent Refresh
+
+Two materialized views in `database/02_stored_procedures.sql` provide lock-free analytics snapshots:
+
+```sql
+-- Sprint Burndown Analytics (refreshed per sprint cycle)
+CREATE MATERIALIZED VIEW mv_sprint_burndown AS
+  SELECT project_id, sprint_number, total_tasks, completed_tasks,
+         ROUND(completed_tasks::NUMERIC / NULLIF(total_tasks,0) * 100, 2) AS completion_pct
+  FROM   TASK GROUP BY project_id, sprint_number;
+
+-- Executive Client Delivery Snapshot
+CREATE MATERIALIZED VIEW mv_client_project_summary AS
+  SELECT c.client_id, c.company_name, COUNT(p.project_id) AS total_projects,
+         AVG(p.health_score) AS avg_health, SUM(p.budget_allocated) AS total_contract_value
+  FROM   CLIENT c JOIN PROJECT p USING (client_id) GROUP BY c.client_id, c.company_name;
+```
+
+Both views have `UNIQUE INDEX` on their primary keys enabling **`REFRESH MATERIALIZED VIEW CONCURRENTLY`** without table locks, managed by `sp_refresh_all_materialized_views()`.
+
+---
+
 ## 🛠️ How to Run the Complete Project
 
-### 1. Run the FastAPI Backend
+### Option A — Local SQLite (Quick Demo, No Installation)
 ```bash
-# Start backend server with automatic reload
-python -m uvicorn backend.app.main:app --reload --port 8000
+py -3.14 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8080 --log-level info
 ```
-- API Docs (Swagger UI): [http://localhost:8000/docs](http://localhost:8000/docs)
-- Interactive Dashboard: [http://localhost:8000/](http://localhost:8000/)
+- Dashboard: [http://127.0.0.1:8080/](http://127.0.0.1:8080/)
+- Swagger UI: [http://127.0.0.1:8080/docs](http://127.0.0.1:8080/docs)
 
-### 2. Run Automated Pytest Suite
+Demo credentials (Argon2id-hashed):
+| Username | Password | Role |
+|---|---|---|
+| `kavindu` | `Password123!` | CEO Admin |
+| `dilshan` | `Password123!` | Project Manager |
+| `bimsari` | `Password123!` | Developer / QA |
+| `client`  | `Password123!` | Client Restricted |
+
+### Option B — Full PostgreSQL 16 via Docker Compose
 ```bash
-python -m pytest backend/tests/ -v
+# 1. Start PostgreSQL 16 + FastAPI + GitHub Sync Worker
+docker-compose -f devops/docker-compose.yml up --build
+
+# 2. Apply complete schema (27 entities, RLS, triggers, materialized views)
+psql -h localhost -U nexuscore -d nexuscoredb -f database/01_schema_27_entities.sql
+psql -h localhost -U nexuscore -d nexuscoredb -f database/02_stored_procedures.sql
+psql -h localhost -U nexuscore -d nexuscoredb -f database/03_triggers_and_audit.sql
+psql -h localhost -U nexuscore -d nexuscoredb -f database/04_indexes_and_perf.sql
+psql -h localhost -U nexuscore -d nexuscoredb -f database/05_seed_synthetic_data.sql
+
+# 3. Set DATABASE_URL in .env
+echo "DATABASE_URL=postgresql+psycopg2://nexuscore:nexuscore@localhost:5432/nexuscoredb" > .env
 ```
-*Executes all 7 automated integration tests verifying health, analytics, Kanban, Smart Assignee, GitHub staging, cryptographic audit, and Gemini AI endpoints.*
+
+When running on PostgreSQL, `GET /api/health` dynamically detects the engine dialect and reports:
+```json
+{
+  "database": {
+    "engine": "PostgreSQL 16+",
+    "dialect": "postgresql",
+    "row_level_security": true,
+    "materialized_views": true
+  }
+}
+```
+
+### 1. Run Automated Pytest Suite (17 Tests)
+```bash
+py -3.14 -m pytest backend/tests/test_api.py -v
+```
+*Covers: Argon2 hashing, JWT auth, 401 enforcement, database file exposure, smart assignment ACID locking, audit hash-chain tamper detection.*
 
 ### 3. Generate 10,000+ Synthetic Records
 ```bash

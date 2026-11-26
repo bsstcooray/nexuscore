@@ -4,15 +4,19 @@ Unified, Database-Centric Management Platform for HelaNexus Software Solutions
 Group AC - CS304.3 Advanced Database Management Systems
 """
 
+import os
 import asyncio
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy.orm import Session
+from sqlalchemy import text
 from backend.app.config import settings
-from backend.app.database import engine, Base, SessionLocal
+from backend.app.database import engine, Base, SessionLocal, get_db
+from backend.app.security import hash_password
 import backend.app.models # Register all 27 SQLAlchemy models in Base.metadata
 from backend.app.routers import (
     auth, overview, projects, smart_assign, github_sync,
@@ -42,7 +46,7 @@ class ConnectionManager:
 ws_manager = ConnectionManager()
 
 def bootstrap_database():
-    """Initializes tables and seeds initial baseline data if database is fresh."""
+    """Initializes tables and seeds initial baseline data with Argon2 password hashing."""
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
@@ -56,7 +60,7 @@ def bootstrap_database():
             db.add_all([c1, c2, c3])
             db.commit()
 
-            # 2. Employees & Users
+            # 2. Employees & Users (Argon2 Hashed)
             e1 = Employee(full_name="Kavindu Kaveesha", work_email="kavindu@helanexus.com", designation="Founder & CEO", department="leadership", hourly_rate=120.0)
             e2 = Employee(full_name="Dilshan Gamage", work_email="dilshan@helanexus.com", designation="Lead Backend Architect", department="engineering", hourly_rate=85.0)
             e3 = Employee(full_name="Bimsari Perera", work_email="bimsari@helanexus.com", designation="Database Administrator", department="engineering", hourly_rate=80.0)
@@ -64,11 +68,12 @@ def bootstrap_database():
             db.add_all([e1, e2, e3, e4])
             db.commit()
 
-            u1 = AppUser(employee_id=e1.employee_id, username="kavindu", password_hash="Password123!", role="ceo_admin", mfa_enabled=False)
-            u2 = AppUser(employee_id=e2.employee_id, username="dilshan", password_hash="Password123!", role="project_manager", mfa_enabled=False)
-            u3 = AppUser(employee_id=e3.employee_id, username="bimsari", password_hash="Password123!", role="developer_qa", mfa_enabled=False)
-            u4 = AppUser(employee_id=e4.employee_id, username="nimna", password_hash="Password123!", role="developer_qa", mfa_enabled=False)
-            u5 = AppUser(employee_id=None, username="client", password_hash="Password123!", role="client", mfa_enabled=False)
+            default_hash = hash_password("Password123!")
+            u1 = AppUser(employee_id=e1.employee_id, username="kavindu", password_hash=default_hash, role="ceo_admin", mfa_enabled=False)
+            u2 = AppUser(employee_id=e2.employee_id, username="dilshan", password_hash=default_hash, role="project_manager", mfa_enabled=False)
+            u3 = AppUser(employee_id=e3.employee_id, username="bimsari", password_hash=default_hash, role="developer_qa", mfa_enabled=False)
+            u4 = AppUser(employee_id=e4.employee_id, username="nimna", password_hash=default_hash, role="developer_qa", mfa_enabled=False)
+            u5 = AppUser(employee_id=None, username="client", password_hash=default_hash, role="client", mfa_enabled=False)
             db.add_all([u1, u2, u3, u4, u5])
             db.commit()
 
@@ -91,6 +96,47 @@ def bootstrap_database():
             db.add(a1)
             db.commit()
             print("[+] Baseline database seeding completed successfully.")
+        else:
+            # Upgrade existing passwords to Argon2 if stored as legacy plaintext
+            users_to_upgrade = db.query(AppUser).filter(~AppUser.password_hash.like("$argon2%")).all()
+            if users_to_upgrade:
+                for u in users_to_upgrade:
+                    u.password_hash = hash_password("Password123!")
+                db.commit()
+                print(f"[+] Security: Upgraded {len(users_to_upgrade)} existing user passwords to Argon2id.")
+
+        # Ensure Projects exist
+        if db.query(Project).count() == 0:
+            c1 = db.query(Client).first()
+            if c1:
+                p1 = Project(client_id=c1.client_id, code="CARE", name="CarePlus Telehealth SaaS", description="HIPAA video telemedicine platform.", status="active", budget_allocated=185000.0, budget_spent=142000.0, health_score=94, risk_level="low", start_date=datetime.now().date(), target_end_date=datetime.now().date())
+                p2 = Project(client_id=c1.client_id, code="FINFLOW", name="FinFlow ERP Gateway", description="Multi-currency ledger.", status="active", budget_allocated=240000.0, budget_spent=210000.0, health_score=88, risk_level="low", start_date=datetime.now().date(), target_end_date=datetime.now().date())
+                db.add_all([p1, p2])
+                db.commit()
+
+        # Ensure Tasks exist
+        if db.query(Task).count() == 0:
+            p1 = db.query(Project).first()
+            e2 = db.query(Employee).first()
+            if p1 and e2:
+                now = datetime.now(timezone.utc)
+                t1 = Task(project_id=p1.project_id, assigned_to=e2.employee_id, title="Implement pg_trgm fuzzy matching for client search", priority="high", status="in_progress", estimated_hours=6.0, deadline=now + timedelta(days=2))
+                t2 = Task(project_id=p1.project_id, assigned_to=e2.employee_id, title="Configure WAL archiving and pgBackRest drill", priority="critical", status="todo", estimated_hours=8.0, deadline=now + timedelta(days=4))
+                t3 = Task(project_id=p1.project_id, assigned_to=e2.employee_id, title="Build SELECT FOR UPDATE task lock allocation procedure", priority="high", status="completed", estimated_hours=4.0, actual_hours=4.0, deadline=now - timedelta(days=1))
+                db.add_all([t1, t2, t3])
+                db.commit()
+
+        # Ensure Genesis Audit Log exists
+        if db.query(AuditLog).count() == 0:
+            import json
+            import hashlib
+            payload = {"code": "CARE", "name": "CarePlus Telehealth SaaS"}
+            payload_str = json.dumps(payload, sort_keys=True)
+            prev_h = "0000000000000000000000000000000000000000000000000000000000000000"
+            curr_h = hashlib.sha256(f"{prev_h}PROJECT1INSERT{payload_str}".encode()).hexdigest()
+            a1 = AuditLog(table_name="PROJECT", record_id=1, action="INSERT", new_data=payload, changed_by="genesis_bootstrap", prev_hash=prev_h, current_hash=curr_h)
+            db.add(a1)
+            db.commit()
     finally:
         db.close()
 
@@ -139,35 +185,94 @@ async def websocket_alerts_endpoint(websocket: WebSocket):
     try:
         while True:
             data = await websocket.receive_text()
-            # Echo or process incoming socket messages
             await ws_manager.broadcast({"type": "ping", "data": data})
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
 
-# Health Check
+# Dynamic Health & Database Diagnostics Endpoint
 @app.get("/api/health")
-def health_check():
+def health_check(db: Session = Depends(get_db)):
+    dialect_name = engine.dialect.name
+    is_postgres = "postgres" in dialect_name
+    
+    db_status = "connected"
+    try:
+        db.execute(text("SELECT 1")).scalar()
+    except Exception as e:
+        db_status = f"error: {str(e)}"
+
     return {
-        "status": "healthy",
+        "status": "healthy" if db_status == "connected" else "degraded",
         "system": "NexusCore",
         "organization": "HelaNexus Software Solutions",
-        "database": "PostgreSQL 16.2 / Dual Engine Operational",
+        "database": {
+            "engine": "PostgreSQL 16+" if is_postgres else "SQLite 3 (Local Development Mode)",
+            "dialect": dialect_name,
+            "status": db_status,
+            "row_level_security": is_postgres,
+            "materialized_views": is_postgres
+        },
         "version": settings.APP_VERSION
     }
 
-# Serve root index.html directly from FastAPI
+# ============================================================================
+# SECURE FRONTEND ASSET ROUTING (No Directory Traversal / No Root Static Mount)
+# ============================================================================
+
 @app.get("/")
 def serve_index():
     return FileResponse("index.html")
 
-# Mount static files (css, js, assets, background images, mascots)
-import os
-if os.path.exists("mascots"):
-    app.mount("/mascots", StaticFiles(directory="mascots"), name="mascots")
-elif os.path.exists("public/mascots"):
+@app.get("/index.html")
+def serve_index_alias():
+    return FileResponse("index.html")
+
+@app.get("/styles.css")
+def serve_styles():
+    return FileResponse("styles.css", media_type="text/css")
+
+@app.get("/app.js")
+def serve_app_js():
+    return FileResponse("app.js", media_type="application/javascript")
+
+@app.get("/mascot.js")
+def serve_mascot_js():
+    return FileResponse("mascot.js", media_type="application/javascript")
+
+@app.get("/particles.min.js")
+def serve_particles_js():
+    return FileResponse("particles.min.js", media_type="application/javascript")
+
+@app.get("/particlesjs-config.json")
+def serve_particles_cfg():
+    return FileResponse("particlesjs-config.json", media_type="application/json")
+
+@app.get("/particlesjs-config-nasa.json")
+def serve_particles_nasa():
+    return FileResponse("particlesjs-config-nasa.json", media_type="application/json")
+
+@app.get("/particlesjs-config-snow.json")
+def serve_particles_snow():
+    return FileResponse("particlesjs-config-snow.json", media_type="application/json")
+
+@app.get("/tech.jpg")
+def serve_tech_img():
+    return FileResponse("tech.jpg", media_type="image/jpeg")
+
+@app.get("/nasa.png")
+def serve_nasa_img():
+    return FileResponse("nasa.png", media_type="image/png")
+
+@app.get("/christmas.jpg")
+def serve_christmas_img():
+    return FileResponse("christmas.jpg", media_type="image/jpeg")
+
+# Isolated Mounts for Public Mascot Media
+if os.path.exists("public/mascots"):
     app.mount("/mascots", StaticFiles(directory="public/mascots"), name="mascots")
+    app.mount("/public/mascots", StaticFiles(directory="public/mascots"), name="public_mascots")
+elif os.path.exists("mascots"):
+    app.mount("/mascots", StaticFiles(directory="mascots"), name="mascots")
 
-app.mount("/static", StaticFiles(directory="."), name="static")
-
-# Mount root directory so index.html, styles.css, mascot.js, app.js are served directly
-app.mount("/", StaticFiles(directory=".", html=True), name="root_static")
+if os.path.exists("public"):
+    app.mount("/public", StaticFiles(directory="public"), name="public")

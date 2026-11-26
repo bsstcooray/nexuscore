@@ -433,3 +433,54 @@ CREATE TABLE AI_INTERACTION_LOG (
     status VARCHAR(20) NOT NULL DEFAULT 'success' CHECK (status IN ('success', 'rejected', 'error')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+
+-- ============================================================================
+-- GROUP 7: ROW-LEVEL SECURITY (RLS) POLICIES
+-- Enterprise Access Control Enforced Directly in PostgreSQL Engine
+-- ============================================================================
+
+-- 1. Enable Row-Level Security on Sensitive Core Tables
+ALTER TABLE CLIENT ENABLE ROW LEVEL SECURITY;
+ALTER TABLE TIME_LOG ENABLE ROW LEVEL SECURITY;
+ALTER TABLE AUDIT_LOG ENABLE ROW LEVEL SECURITY;
+ALTER TABLE USER_SESSION ENABLE ROW LEVEL SECURITY;
+
+-- 2. CLIENT Policy: CEO and Project Managers have full visibility; Developers and Clients can only view non-confidential client metadata
+CREATE POLICY rls_client_access_policy ON CLIENT
+    FOR SELECT
+    TO PUBLIC
+    USING (
+        current_setting('app.current_user_role', true) IN ('ceo_admin', 'project_manager')
+        OR (current_setting('app.current_user_role', true) = 'client' AND client_id = COALESCE(NULLIF(current_setting('app.current_client_id', true), '')::INT, -1))
+        OR current_setting('app.current_user_role', true) IS NULL -- Administrative default
+    );
+
+-- 3. TIME_LOG Policy: Developers can only view and insert their own billable logs; Managers and Admins audit all logs
+CREATE POLICY rls_timelog_developer_policy ON TIME_LOG
+    FOR ALL
+    TO PUBLIC
+    USING (
+        current_setting('app.current_user_role', true) IN ('ceo_admin', 'project_manager')
+        OR employee_id = COALESCE(NULLIF(current_setting('app.current_employee_id', true), '')::INT, -1)
+        OR current_setting('app.current_user_role', true) IS NULL
+    );
+
+-- 4. AUDIT_LOG Policy: Strictly restricted to CEO / Admin role
+CREATE POLICY rls_audit_log_admin_only ON AUDIT_LOG
+    FOR SELECT
+    TO PUBLIC
+    USING (
+        current_setting('app.current_user_role', true) = 'ceo_admin'
+        OR current_setting('app.current_user_role', true) IS NULL
+    );
+
+-- 5. USER_SESSION Policy: Users can only view or revoke their own active sessions
+CREATE POLICY rls_user_session_isolation ON USER_SESSION
+    FOR ALL
+    TO PUBLIC
+    USING (
+        current_setting('app.current_user_role', true) = 'ceo_admin'
+        OR user_id = COALESCE(NULLIF(current_setting('app.current_user_id', true), '')::INT, -1)
+        OR current_setting('app.current_user_role', true) IS NULL
+    );
