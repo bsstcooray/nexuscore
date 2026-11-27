@@ -60,7 +60,7 @@ def get_ranked_candidates(task_id: int = 1, db: Session = Depends(get_db)):
         # E. Determine developer's primary verified skill
         top_skill = "Full Stack Architecture"
         if emp_skills:
-            best_skill_record = max(emp_skills, key=lambda s: s.competency_level or 1)
+            best_skill_record = max(emp_skills, key=lambda s: getattr(s, 'proficiency_level', 1) or 1)
             sk = db.query(Skill).filter(Skill.skill_id == best_skill_record.skill_id).first()
             if sk:
                 top_skill = sk.name

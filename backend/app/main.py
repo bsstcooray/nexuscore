@@ -20,7 +20,8 @@ from backend.app.security import hash_password
 import backend.app.models # Register all 27 SQLAlchemy models in Base.metadata
 from backend.app.routers import (
     auth, overview, projects, smart_assign, github_sync,
-    telemetry, security_audit, database_admin, gemini_ai
+    telemetry, security_audit, database_admin, gemini_ai,
+    clients, employees, bugs, time_tracking, search, reports
 )
 
 # Active WebSocket Connections Manager
@@ -137,6 +138,84 @@ def bootstrap_database():
             a1 = AuditLog(table_name="PROJECT", record_id=1, action="INSERT", new_data=payload, changed_by="genesis_bootstrap", prev_hash=prev_h, current_hash=curr_h)
             db.add(a1)
             db.commit()
+
+        # Ensure Skills and Employee Skills exist
+        from backend.app.models import Skill, EmployeeSkill, ProjectAssignment, ClientInteraction
+        if db.query(Skill).count() == 0:
+            s1 = Skill(name="PostgreSQL 16 Architecture", category="database")
+            s2 = Skill(name="pg_trgm Fuzzy Search", category="database")
+            s3 = Skill(name="FastAPI & Async Python", category="backend")
+            s4 = Skill(name="Docker & WAL PITR", category="devops")
+            db.add_all([s1, s2, s3, s4])
+            db.commit()
+
+            e2 = db.query(Employee).filter(Employee.work_email == "dilshan@helanexus.com").first()
+            e3 = db.query(Employee).filter(Employee.work_email == "bimsari@helanexus.com").first()
+            if e2 and e3:
+                es1 = EmployeeSkill(employee_id=e2.employee_id, skill_id=s1.skill_id, proficiency_level=5, years_experience=4.0)
+                es2 = EmployeeSkill(employee_id=e2.employee_id, skill_id=s3.skill_id, proficiency_level=4, years_experience=3.5)
+                es3 = EmployeeSkill(employee_id=e3.employee_id, skill_id=s1.skill_id, proficiency_level=5, years_experience=4.5)
+                es4 = EmployeeSkill(employee_id=e3.employee_id, skill_id=s2.skill_id, proficiency_level=4, years_experience=3.0)
+                db.add_all([es1, es2, es3, es4])
+                db.commit()
+
+        # Ensure Bugs exist
+        if db.query(Bug).count() == 0:
+            p1 = db.query(Project).first()
+            t1 = db.query(Task).first()
+            e2 = db.query(Employee).first()
+            if p1:
+                b1 = Bug(
+                    project_id=p1.project_id,
+                    task_id=t1.task_id if t1 else None,
+                    title="Deadlock detected during concurrent task allocation in sp_assign_task_smart",
+                    severity="critical",
+                    status="reported",
+                    steps_to_reproduce="Simulate concurrent sprint manager assignments on Task #1.",
+                    assigned_to=e2.employee_id if e2 else None,
+                    github_issue_id=101,
+                    reported_by="qa_engineer"
+                )
+                b2 = Bug(
+                    project_id=p1.project_id,
+                    title="pg_trgm GIN index scan latency threshold exceeded on large client datasets",
+                    severity="high",
+                    status="investigating",
+                    steps_to_reproduce="Run similarity search across 50,000 synthetic company records.",
+                    assigned_to=e2.employee_id if e2 else None,
+                    github_issue_id=102,
+                    reported_by="db_benchmark_runner"
+                )
+                db.add_all([b1, b2])
+                db.commit()
+
+        # Ensure Time Logs exist
+        from backend.app.models import TimeLog
+        if db.query(TimeLog).count() == 0:
+            t1 = db.query(Task).first()
+            e2 = db.query(Employee).first()
+            if t1 and e2:
+                tl1 = TimeLog(task_id=t1.task_id, employee_id=e2.employee_id, hours_spent=4.5, work_summary="Implemented GIN trigram index and similarity threshold query.", is_billable=True, logged_date=datetime.now().date())
+                tl2 = TimeLog(task_id=t1.task_id, employee_id=e2.employee_id, hours_spent=2.0, work_summary="Code review and unit test additions.", is_billable=False, logged_date=datetime.now().date())
+                db.add_all([tl1, tl2])
+                db.commit()
+
+        # Ensure Project Assignments exist
+        if db.query(ProjectAssignment).count() == 0:
+            p1 = db.query(Project).first()
+            e2 = db.query(Employee).first()
+            if p1 and e2:
+                pa1 = ProjectAssignment(project_id=p1.project_id, employee_id=e2.employee_id, assigned_role="Lead Architect", allocation_percentage=60.0)
+                db.add(pa1)
+                db.commit()
+
+        # Ensure Client Interaction exists
+        if db.query(ClientInteraction).count() == 0:
+            c1 = db.query(Client).first()
+            if c1:
+                ci1 = ClientInteraction(client_id=c1.client_id, interaction_type="email", summary="Sprint 4 Delivery Milestone & HIPAA Compliance Sign-Off", details="Client approved milestone deliverables and requested penetration test report.", sentiment_score=0.9, logged_by=1)
+                db.add(ci1)
+                db.commit()
     finally:
         db.close()
 
@@ -171,6 +250,12 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(overview.router)
 app.include_router(projects.router)
+app.include_router(clients.router)
+app.include_router(employees.router)
+app.include_router(bugs.router)
+app.include_router(time_tracking.router)
+app.include_router(search.router)
+app.include_router(reports.router)
 app.include_router(smart_assign.router)
 app.include_router(github_sync.router)
 app.include_router(telemetry.router)

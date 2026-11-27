@@ -35,6 +35,20 @@ def receive_github_webhook(payload: Dict[str, Any], db: Session = Depends(get_db
     if not issue:
         return {"status": "ignored", "reason": "No issue payload in webhook."}
 
+    issue_num = issue.get("number", 0)
+
+    # FR-47: Prevent duplicate processing of GitHub events
+    existing_staged = db.query(GithubStaging).filter(
+        GithubStaging.issue_number == issue_num,
+        GithubStaging.staging_status == "pending"
+    ).first()
+    if existing_staged:
+        return {
+            "status": "duplicate_prevented",
+            "staging_id": existing_staged.staging_id,
+            "message": f"FR-47 Enforced: GitHub issue #{issue_num} already pending in staging queue. Duplicate ignored."
+        }
+
     # Find or create active sync run
     sync_run = db.query(SyncRun).filter(SyncRun.status == "processing").first()
     if not sync_run:

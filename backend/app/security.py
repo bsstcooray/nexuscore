@@ -6,6 +6,7 @@ Group AC - CS304.3 Advanced Database Management Systems
 
 import os
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 import pyotp
@@ -81,6 +82,7 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
     to_encode.update({
         "exp": int(expire.timestamp()),
         "iat": int(now_utc.timestamp()),
+        "jti": str(uuid.uuid4()),
         "iss": "nexuscore-auth-service"
     })
     
