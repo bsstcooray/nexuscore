@@ -1,242 +1,107 @@
-"""
-NexusCore Employee & Staff Management Router
-Staff directory, competencies/skills, capacity calculation, and user account association.
-Implements FR-21, FR-22, FR-23, FR-24, FR-57.
-"""
+"""Staff directory, skills and workload. Hourly rates are hidden from developers by a column-level GRANT, not by Python."""
+from typing import Optional
 
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
-from sqlalchemy import func
-from backend.app.database import get_db
-from backend.app.models import Employee, EmployeeSkill, Skill, AppUser, Task
-from backend.app.schemas import EmployeeCreate, EmployeeUpdate, EmployeeSkillAssign
-from backend.app.security import get_current_user, require_role
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import text
+
+from backend.app.core.database import row, rows, scalar
+from backend.app.core.deps import MANAGERS, STAFF, Ctx, user_db
+from backend.app.schemas import EmployeeCreate, EmployeeSkillAssign, EmployeeUpdate
 
 router = APIRouter(prefix="/api/employees", tags=["Employee Management"])
+REDACTED = "[REDACTED - ROLE RESTRICTED]"
+
+
+def _rate_sql(ctx: Ctx) -> str:
+    return "e.hourly_rate" if ctx.user["role"] in MANAGERS else "NULL::numeric AS hourly_rate"
+
 
 @router.get("")
-def list_employees(
-    department: Optional[str] = None,
-    is_active: Optional[bool] = True,
-    db: Session = Depends(get_db)
-):
-    """
-    FR-21, FR-22: List employees with designation, department, and active workload hours.
-    """
-    query = db.query(Employee)
-    if is_active is not None:
-        query = query.filter(Employee.is_active == is_active)
-    if department:
-        query = query.filter(Employee.department == department)
+def list_employees(department: Optional[str] = None, is_active: Optional[bool] = True, ctx: Ctx = Depends(user_db(*STAFF))):
+    data = rows(ctx.db, f"""SELECT e.employee_id, e.full_name, e.work_email, e.designation, e.department, {_rate_sql(ctx)},
+                                  e.weekly_capacity_hours, e.is_active,
+                                  COALESCE((SELECT SUM(t.estimated_hours) FROM task t WHERE t.assigned_to = e.employee_id
+                                             AND t.status IN ('todo','in_progress','review')), 0) AS allocated_hours,
+                                  (SELECT COUNT(*) FROM employee_skill s WHERE s.employee_id = e.employee_id) AS skills_count
+                             FROM employee e
+                            WHERE (:a IS NULL OR e.is_active = :a) AND (:d IS NULL OR e.department = :d) ORDER BY e.employee_id""",
+                a=is_active, d=department)
+    for d in data:
+        cap = float(d["weekly_capacity_hours"]) * 2          # one 2-week sprint
+        d["sprint_capacity_hours"] = cap
+        d["capacity_utilization_pct"] = round(float(d["allocated_hours"]) / cap * 100, 1) if cap else 0
+        d["hourly_rate"] = float(d["hourly_rate"]) if d["hourly_rate"] is not None else REDACTED
+    if ctx.user["role"] == "ceo_admin":
+        accounts = {r["employee_id"]: r for r in rows(ctx.db, "SELECT employee_id, username, role::text AS role, is_locked FROM app_user WHERE employee_id IS NOT NULL")}
+        for d in data:
+            a = accounts.get(d["employee_id"])
+            d["system_account"] = {"username": a["username"], "role": a["role"], "is_active": not a["is_locked"]} if a else None
+    return data
 
-    employees = query.all()
-    results = []
 
-    for emp in employees:
-        # Calculate active task allocated hours
-        active_hours = db.query(func.sum(Task.estimated_hours)).filter(
-            Task.assigned_to == emp.employee_id,
-            Task.status.in_(["todo", "in_progress", "review"])
-        ).scalar() or 0.0
+@router.get("/skills")
+def list_skills(ctx: Ctx = Depends(user_db(*STAFF))):
+    return rows(ctx.db, "SELECT skill_id, name, category FROM skill ORDER BY category, name")
 
-        # Associated user account (FR-23, FR-24)
-        user_account = db.query(AppUser).filter(AppUser.employee_id == emp.employee_id).first()
-
-        # Certified skills count
-        skills = db.query(EmployeeSkill).filter(EmployeeSkill.employee_id == emp.employee_id).all()
-
-        results.append({
-            "employee_id": emp.employee_id,
-            "full_name": emp.full_name,
-            "work_email": emp.work_email,
-            "designation": emp.designation,
-            "department": emp.department,
-            "hourly_rate": float(emp.hourly_rate),
-            "weekly_capacity_hours": float(emp.weekly_capacity_hours or 40.0),
-            "allocated_hours": float(active_hours),
-            "capacity_utilization_pct": round(min(100.0, (float(active_hours) / float(emp.weekly_capacity_hours or 40.0)) * 100.0), 1),
-            "is_active": emp.is_active,
-            "skills_count": len(skills),
-            "system_account": {
-                "username": user_account.username if user_account else None,
-                "role": user_account.role if user_account else None,
-                "is_active": (not user_account.is_locked) if user_account else None
-            } if user_account else None
-        })
-
-    return results
 
 @router.get("/{employee_id}")
-def get_employee_detail(employee_id: int, db: Session = Depends(get_db)):
-    """
-    FR-22, FR-23: View detailed employee record including skills, projects, and workload.
-    """
-    emp = db.query(Employee).filter(Employee.employee_id == employee_id).first()
-    if not emp:
-        raise HTTPException(status_code=404, detail="Employee not found.")
+def employee_detail(employee_id: int, ctx: Ctx = Depends(user_db(*STAFF))):
+    e = row(ctx.db, f"""SELECT e.employee_id, e.full_name, e.work_email, e.designation, e.department, {_rate_sql(ctx)},
+                               e.weekly_capacity_hours, e.is_active FROM employee e WHERE e.employee_id = :id""", id=employee_id)
+    if not e:
+        raise HTTPException(404, "Employee not found.")
+    e["hourly_rate"] = float(e["hourly_rate"]) if e["hourly_rate"] is not None else REDACTED
+    e["skills"] = rows(ctx.db, """SELECT s.skill_id, s.name AS skill_name, s.category, es.proficiency_level AS competency_level, es.years_experience
+                                    FROM employee_skill es JOIN skill s ON s.skill_id = es.skill_id WHERE es.employee_id = :id ORDER BY s.name""", id=employee_id)
+    w = row(ctx.db, """SELECT COUNT(*) AS n, COALESCE(SUM(estimated_hours), 0) AS hrs FROM task
+                        WHERE assigned_to = :id AND status IN ('todo','in_progress','review')""", id=employee_id)
+    cap = float(e["weekly_capacity_hours"]) * 2
+    e.update({"active_tasks_count": w["n"], "allocated_hours": float(w["hrs"]), "sprint_capacity_hours": cap,
+              "available_hours": max(0.0, cap - float(w["hrs"]))})
+    return e
 
-    skills_data = (
-        db.query(EmployeeSkill, Skill)
-        .join(Skill, EmployeeSkill.skill_id == Skill.skill_id)
-        .filter(EmployeeSkill.employee_id == employee_id)
-        .all()
-    )
 
-    skills_list = [
-        {
-            "skill_id": s.skill_id,
-            "skill_name": s.name,
-            "category": s.category,
-            "competency_level": es.proficiency_level,
-            "years_experience": float(es.years_experience or 1.0)
-        }
-        for es, s in skills_data
-    ]
+@router.post("", status_code=201)
+def create_employee(p: EmployeeCreate, ctx: Ctx = Depends(user_db("ceo_admin"))):
+    eid = scalar(ctx.db, """INSERT INTO employee (full_name, work_email, designation, department, hourly_rate, weekly_capacity_hours)
+                            VALUES (:full_name, :work_email, :designation, :department, :hourly_rate, :weekly_capacity_hours) RETURNING employee_id""",
+                 **p.model_dump())
+    ctx.commit()
+    return {"status": "created", "employee_id": eid, "name": p.full_name}
 
-    active_tasks = db.query(Task).filter(
-        Task.assigned_to == employee_id,
-        Task.status.in_(["todo", "in_progress", "review"])
-    ).all()
-
-    allocated_hours = sum(float(t.estimated_hours) for t in active_tasks)
-    capacity = float(emp.weekly_capacity_hours or 40.0)
-
-    user_acc = db.query(AppUser).filter(AppUser.employee_id == employee_id).first()
-
-    return {
-        "employee_id": emp.employee_id,
-        "full_name": emp.full_name,
-        "work_email": emp.work_email,
-        "designation": emp.designation,
-        "department": emp.department,
-        "hourly_rate": float(emp.hourly_rate),
-        "weekly_capacity_hours": capacity,
-        "allocated_hours": allocated_hours,
-        "available_hours": max(0.0, capacity - allocated_hours),
-        "is_active": emp.is_active,
-        "skills": skills_list,
-        "active_tasks_count": len(active_tasks),
-        "user_account": {
-            "username": user_acc.username,
-            "role": user_acc.role,
-            "mfa_enabled": user_acc.mfa_enabled
-        } if user_acc else None
-    }
-
-@router.post("", status_code=status.HTTP_201_CREATED)
-def create_employee(
-    payload: EmployeeCreate,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-21: Create a new employee record.
-    """
-    existing = db.query(Employee).filter(Employee.work_email == payload.work_email).first()
-    if existing:
-        raise HTTPException(status_code=400, detail=f"Employee email '{payload.work_email}' already registered.")
-
-    emp = Employee(
-        full_name=payload.full_name,
-        work_email=payload.work_email,
-        designation=payload.designation,
-        department=payload.department,
-        hourly_rate=payload.hourly_rate,
-        weekly_capacity_hours=payload.weekly_capacity_hours,
-        is_active=True
-    )
-    db.add(emp)
-    db.commit()
-    db.refresh(emp)
-
-    return {"status": "created", "employee_id": emp.employee_id, "name": emp.full_name}
 
 @router.put("/{employee_id}")
-def update_employee(
-    employee_id: int,
-    payload: EmployeeUpdate,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-21, FR-24: Update employee details and active status.
-    """
-    emp = db.query(Employee).filter(Employee.employee_id == employee_id).first()
-    if not emp:
-        raise HTTPException(status_code=404, detail="Employee not found.")
+def update_employee(employee_id: int, p: EmployeeUpdate, ctx: Ctx = Depends(user_db("ceo_admin"))):
+    data = p.model_dump(exclude_unset=True)
+    if not data:
+        raise HTTPException(400, "Nothing to update.")
+    sets = ", ".join(f"{k} = :{k}" for k in data)
+    n = ctx.db.execute(text(f"UPDATE employee SET {sets} WHERE employee_id = :id"), {**data, "id": employee_id}).rowcount
+    if not n:
+        raise HTTPException(404, "Employee not found.")
+    ctx.commit()
+    return {"status": "success", "employee_id": employee_id, "message": "Employee updated."}
 
-    for field, val in payload.model_dump(exclude_unset=True).items():
-        setattr(emp, field, val)
-
-    db.commit()
-    return {"status": "success", "employee_id": employee_id, "message": "Employee updated successfully."}
 
 @router.post("/{employee_id}/skills")
-def assign_employee_skill(
-    employee_id: int,
-    payload: EmployeeSkillAssign,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-22: Store and update technical competencies and skill levels for an employee.
-    """
-    emp = db.query(Employee).filter(Employee.employee_id == employee_id).first()
-    if not emp:
-        raise HTTPException(status_code=404, detail="Employee not found.")
+def assign_skill(employee_id: int, p: EmployeeSkillAssign, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    ctx.db.execute(text("""INSERT INTO employee_skill (employee_id, skill_id, proficiency_level, years_experience)
+                           VALUES (:e, :s, :l, :y)
+                           ON CONFLICT (employee_id, skill_id) DO UPDATE SET proficiency_level = :l, years_experience = :y"""),
+                   {"e": employee_id, "s": p.skill_id, "l": p.competency_level, "y": p.years_experience})
+    ctx.commit()
+    return {"status": "success", "employee_id": employee_id, "skill_id": p.skill_id}
 
-    skill = db.query(Skill).filter(Skill.skill_id == payload.skill_id).first()
-    if not skill:
-        raise HTTPException(status_code=404, detail="Skill not found.")
-
-    emp_skill = db.query(EmployeeSkill).filter(
-        EmployeeSkill.employee_id == employee_id,
-        EmployeeSkill.skill_id == payload.skill_id
-    ).first()
-
-    if emp_skill:
-        emp_skill.proficiency_level = payload.competency_level
-        emp_skill.years_experience = payload.years_experience
-    else:
-        emp_skill = EmployeeSkill(
-            employee_id=employee_id,
-            skill_id=payload.skill_id,
-            proficiency_level=payload.competency_level,
-            years_experience=payload.years_experience
-        )
-        db.add(emp_skill)
-
-    db.commit()
-    return {"status": "success", "employee_id": employee_id, "skill_id": payload.skill_id}
 
 @router.get("/{employee_id}/workload")
-def get_employee_workload(employee_id: int, db: Session = Depends(get_db)):
-    """
-    FR-31, FR-57: Real-time calculation of developer workload vs weekly limit.
-    """
-    emp = db.query(Employee).filter(Employee.employee_id == employee_id).first()
-    if not emp:
-        raise HTTPException(status_code=404, detail="Employee not found.")
-
-    tasks = db.query(Task).filter(
-        Task.assigned_to == employee_id,
-        Task.status.in_(["todo", "in_progress", "review"])
-    ).all()
-
-    total_allocated = sum(float(t.estimated_hours) for t in tasks)
-    cap = float(emp.weekly_capacity_hours or 40.0)
-
-    return {
-        "employee_id": emp.employee_id,
-        "name": emp.full_name,
-        "weekly_capacity_hours": cap,
-        "allocated_hours": total_allocated,
-        "remaining_capacity_hours": max(0.0, cap - total_allocated),
-        "is_overloaded": total_allocated > cap,
-        "active_tasks_count": len(tasks),
-        "tasks": [
-            {"task_id": t.task_id, "title": t.title, "priority": t.priority, "status": t.status, "estimated_hours": float(t.estimated_hours)}
-            for t in tasks
-        ]
-    }
+def workload(employee_id: int, ctx: Ctx = Depends(user_db(*STAFF))):
+    e = row(ctx.db, "SELECT employee_id, full_name, weekly_capacity_hours FROM employee WHERE employee_id = :id", id=employee_id)
+    if not e:
+        raise HTTPException(404, "Employee not found.")
+    tasks = rows(ctx.db, """SELECT task_id, title, priority::text AS priority, status::text AS status, estimated_hours FROM task
+                             WHERE assigned_to = :id AND status IN ('todo','in_progress','review') ORDER BY deadline""", id=employee_id)
+    total = sum(float(t["estimated_hours"]) for t in tasks)
+    cap = float(e["weekly_capacity_hours"]) * 2
+    return {"employee_id": employee_id, "name": e["full_name"], "sprint_capacity_hours": cap, "allocated_hours": total,
+            "remaining_capacity_hours": max(0.0, cap - total), "utilization_pct": round(total / cap * 100, 1) if cap else 0,
+            "is_overloaded": total > cap, "active_tasks_count": len(tasks), "tasks": tasks}

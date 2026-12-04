@@ -1,113 +1,98 @@
-#!/usr/bin/env python3
 """
-NexusCore GitHub Sync Service (Decoupled Background Worker)
-Pulls issues from GitHub REST API into GITHUB_STAGING table.
-Group AC - CS304.3 Advanced Database Management Systems
-"""
+GitHub Sync Service (decoupled, runs as its own process).
 
+    python services/github_sync_service.py --once        # fetch issues once and exit
+    python services/github_sync_service.py --interval 300
+    python services/github_sync_service.py --file services/sample_issues.json   # offline demo, no GitHub token needed
+
+It NEVER touches the BUG table. It delivers each issue to the API webhook (-> GITHUB_STAGING) exactly like GitHub's own
+webhooks do, then asks a manager account to run the validating stored procedure sp_sync_github_staging().
+Configuration comes from environment variables / .env:  NEXUSCORE_URL, GITHUB_TOKEN, GITHUB_REPO, GITHUB_WEBHOOK_SECRET,
+SYNC_USERNAME, SYNC_PASSWORD (a project-manager account).
+"""
+import argparse
+import hashlib
+import hmac
+import json
 import os
-import sys
 import time
-
-# Ensure repository root is on sys.path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from pathlib import Path
 
 import requests
-from datetime import datetime, timezone
-from backend.app.database import SessionLocal
-from backend.app.models import SyncRun, GithubStaging, Bug
 
-class GitHubSyncWorker:
-    def __init__(self, repo: str = "HelaNexus/nexus-core-mono", token: str = None):
-        self.repo = repo
-        self.token = token or os.getenv("GITHUB_TOKEN", "")
-        self.headers = {"Accept": "application/vnd.github.v3+json"}
-        if self.token:
-            self.headers["Authorization"] = f"token {self.token}"
+ROOT = Path(__file__).resolve().parent.parent
+env = ROOT / ".env"
+if env.exists():
+    for line in env.read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.split(" #")[0].strip())
 
-    def run_sync_cycle(self):
-        print(f"[*] Starting GitHub Sync Cycle for repository '{self.repo}'...")
-        db = SessionLocal()
-        
-        # 1. Create SYNC_RUN record
-        sync_run = SyncRun(source="github-sync-service", status="processing")
-        db.add(sync_run)
-        db.commit()
-        db.refresh(sync_run)
+API = os.getenv("NEXUSCORE_URL", "http://127.0.0.1:8080").rstrip("/")
+REPO = os.getenv("GITHUB_REPO", "HelaNexus/nexus-core-mono")
+TOKEN = os.getenv("GITHUB_TOKEN", "")
+SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 
-        try:
-            # 2. Fetch issues from GitHub API or simulated webhook buffer
-            items = []
-            if self.token:
-                url = f"https://api.github.com/repos/{self.repo}/issues?state=all&per_page=30"
-                res = requests.get(url, headers=self.headers, timeout=10)
-                if res.status_code == 200:
-                    items = res.json()
-            
-            # If token not configured or network offline, generate realistic test issues
-            if not items:
-                items = [
-                    {
-                        "number": 1045,
-                        "title": "Fix deadlocks in task allocation with SELECT FOR UPDATE",
-                        "state": "open",
-                        "labels": [{"name": "critical"}],
-                        "user": {"login": "dilshan-gamage"}
-                    },
-                    {
-                        "number": 1046,
-                        "title": "Optimize GIN trigram index query plan on CLIENT.company_name",
-                        "state": "open",
-                        "labels": [{"name": "high"}],
-                        "user": {"login": "bimsari-p"}
-                    },
-                    {
-                        "number": 1047,
-                        "title": "Verify SHA-256 audit ledger hash chain repair procedure",
-                        "state": "closed",
-                        "labels": [{"name": "security"}],
-                        "user": {"login": "kavindu-k"}
-                    }
-                ]
 
-            print(f"[+] Fetched {len(items)} issues from upstream source.")
-            sync_run.items_fetched = len(items)
+def fetch_from_github(since: str | None) -> list[dict]:
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    if TOKEN:
+        headers["Authorization"] = f"Bearer {TOKEN}"
+    params = {"state": "all", "per_page": 100, **({"since": since} if since else {})}
+    r = requests.get(f"https://api.github.com/repos/{REPO}/issues", headers=headers, params=params, timeout=30)
+    r.raise_for_status()
+    return r.json()
 
-            # 3. Stage into GITHUB_STAGING (Decoupled: never write directly to main tables!)
-            staged_count = 0
-            for item in items:
-                staging_entry = GithubStaging(
-                    run_id=sync_run.run_id,
-                    issue_number=item.get("number"),
-                    title=item.get("title", ""),
-                    state=item.get("state", "open"),
-                    raw_payload=item,
-                    staging_status="pending"
-                )
-                db.add(staging_entry)
-                staged_count += 1
 
-            db.commit()
-            print(f"[+] Staged {staged_count} records into GITHUB_STAGING.")
+def deliver(issue: dict) -> str:
+    body = json.dumps({"action": "synced", "issue": issue, "repository": {"full_name": REPO}}).encode()
+    headers = {"Content-Type": "application/json"}
+    if SECRET:
+        headers["X-Hub-Signature-256"] = "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    r = requests.post(f"{API}/api/github/webhook", data=body, headers=headers, timeout=20)
+    r.raise_for_status()
+    return r.json()["status"]
 
-            # 4. Trigger single-transaction stored procedure processing
-            from backend.app.routers.github_sync import process_staging_queue
-            result = process_staging_queue(db=db)
-            print(f"[+] Staging processed: {result}")
 
-            sync_run.status = "completed"
-            sync_run.completed_at = datetime.now(timezone.utc)
-            db.commit()
-            print("[OK] GitHub sync run finished successfully.")
+def process() -> dict | None:
+    user, pw = os.getenv("SYNC_USERNAME"), os.getenv("SYNC_PASSWORD")
+    if not (user and pw):
+        print("  (SYNC_USERNAME / SYNC_PASSWORD not set: issues stay in staging until a manager clicks 'Run sp_sync_github_staging')")
+        return None
+    tok = requests.post(f"{API}/api/auth/login", json={"username": user, "password": pw}, timeout=20).json()["access_token"]
+    h = {"Authorization": f"Bearer {tok}"}
+    try:
+        return requests.post(f"{API}/api/github/process-staging", headers=h, timeout=60).json()
+    finally:
+        requests.post(f"{API}/api/auth/logout", headers=h, timeout=10)
 
-        except Exception as e:
-            sync_run.status = "failed"
-            sync_run.error_log = str(e)
-            db.commit()
-            print(f"[!] Error during GitHub sync cycle: {e}")
-        finally:
-            db.close()
+
+def cycle(source_file: str | None, since: str | None) -> None:
+    issues = json.loads(Path(source_file).read_text(encoding="utf-8")) if source_file else fetch_from_github(since)
+    issues = [i for i in issues if "pull_request" not in i]               # PRs are returned by the issues endpoint too
+    stats: dict[str, int] = {}
+    for issue in issues:
+        s = deliver(issue)
+        stats[s] = stats.get(s, 0) + 1
+    print(f"[sync] {len(issues)} issue(s) delivered to staging: {stats}")
+    result = process()
+    if result:
+        print(f"[sync] stored procedure result: {result}")
+
 
 if __name__ == "__main__":
-    worker = GitHubSyncWorker()
-    worker.run_sync_cycle()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--interval", type=int, default=300)
+    ap.add_argument("--file", help="read issues from a JSON file instead of calling GitHub (offline demo)")
+    a = ap.parse_args()
+    last = None
+    while True:
+        try:
+            cycle(a.file, last)
+            last = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        except Exception as e:
+            print(f"[sync] cycle failed: {type(e).__name__}: {e}")
+        if a.once or a.file:
+            break
+        time.sleep(a.interval)

@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+:root {
+  --bg-deep: #060913;
+  --glass-bg: rgba(15, 23, 42, 0.58);
+  --glass-border: rgba(56, 189, 248, 0.22);
+}
+
+html {
+  background-color: var(--bg-deep);
+}
+
+html,
+body {
+  color: #f8fafc;
+  font-family: var(--font-geist-sans), system-ui, -apple-system, sans-serif;
+  overflow-x: hidden;
+}
+
+/* Glassmorphic Panel */
+.glass-panel {
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.65) 0%, rgba(10, 16, 30, 0.52) 100%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.08), 0 12px 32px -8px rgba(0, 0, 0, 0.55);
+}
+
+.glass-panel:hover {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.4);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.6);
+}

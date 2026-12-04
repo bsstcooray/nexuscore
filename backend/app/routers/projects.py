@@ -1,484 +1,259 @@
-"""
-NexusCore Projects, Sprints & Kanban Tasks Router
-Full CRUD, Project Assignments, Workload Enforcements (FR-31, FR-32),
-DAG dependency checks, Metric Refreshes (FR-20), and Financial Redaction for Dev/QA (FR-05).
-"""
+"""Projects, sprints, Kanban and tasks. Business rules (dependencies, workload, status history) live in DB triggers."""
+from typing import Optional
 
-from datetime import datetime, timezone, timedelta
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
-from sqlalchemy import func
-from backend.app.database import get_db
-from backend.app.models import (
-    Project, Task, Bug, TaskDependency, TaskStatusHistory, Employee,
-    ProjectAssignment, Client, GithubReference
-)
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import text
+
+from backend.app.core.database import row, rows, scalar
+from backend.app.core.deps import MANAGERS, STAFF, Ctx, user_db
 from backend.app.schemas import (
-    ProjectCreate, ProjectUpdate, ProjectAssignmentCreate,
-    TaskCreate, TaskUpdate, TaskStatusUpdate
-)
-from backend.app.security import get_current_user, require_role
+    DependencyCreate, ProjectAssignmentCreate, ProjectCreate, ProjectUpdate, TaskCreate, TaskStatusUpdate, TaskUpdate)
 
 router = APIRouter(prefix="/api/projects", tags=["Projects, Sprints & Kanban"])
+REDACTED = "[REDACTED - ROLE RESTRICTED]"
+
+
+def _is_mgr(ctx: Ctx) -> bool:
+    return ctx.user["role"] in MANAGERS
+
+
+def _assignee(ctx: Ctx) -> tuple[str, str]:
+    """(join, name expression). External clients are not even GRANTed the employee table, so they see 'Delivery team'."""
+    if ctx.user["role"] == "client":
+        return "", "'Delivery team'"
+    return "LEFT JOIN employee e ON e.employee_id = t.assigned_to", "COALESCE(e.full_name, 'Unassigned')"
+
+
+def _client_name_sql(ctx: Ctx) -> str:
+    return "(SELECT c.company_name FROM client c WHERE c.client_id = p.client_id)"
+
+
+def _fin(item: dict, ctx: Ctx) -> dict:
+    if not _is_mgr(ctx):
+        item["budget_allocated"] = REDACTED
+        item["budget_spent"] = REDACTED
+    else:
+        item["budget_allocated"] = float(item["budget_allocated"])
+        item["budget_spent"] = float(item["budget_spent"])
+    return item
+
+
+def _fin_cols(ctx: Ctx) -> str:
+    # Developers/clients are not even GRANTed these columns, so the SQL must not mention them.
+    return ("p.budget_allocated, p.budget_spent" if _is_mgr(ctx) else "NULL::numeric AS budget_allocated, NULL::numeric AS budget_spent")
+
 
 @router.get("")
-def list_projects(
-    status: Optional[str] = None,
-    client_id: Optional[int] = None,
-    current_user: Optional[dict] = Depends(get_current_user),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-14: View project list.
-    FR-05: Redacts financial budget numbers if user is developer_qa.
-    """
-    role = current_user.get("role") if current_user else "ceo_admin"
-    is_restricted_dev = role == "developer_qa"
+def list_projects(project_status: Optional[str] = None, client_id: Optional[int] = None,
+                  ctx: Ctx = Depends(user_db())):
+    data = rows(ctx.db, f"""SELECT p.project_id, p.code, p.name, p.description, p.status::text AS status, p.health_score, p.risk_level,
+                                  p.client_id, {_client_name_sql(ctx)} AS client_name, p.start_date, p.target_end_date, {_fin_cols(ctx)}
+                             FROM project p
+                            WHERE (:s IS NULL OR p.status = CAST(:s AS project_status_enum)) AND (:c IS NULL OR p.client_id = :c)
+                            ORDER BY p.project_id""", s=project_status, c=client_id)
+    return [_fin(d, ctx) for d in data]
 
-    query = db.query(Project)
-    if status:
-        query = query.filter(Project.status == status)
-    if client_id:
-        query = query.filter(Project.client_id == client_id)
 
-    projects = query.all()
-    results = []
-    for p in projects:
-        item = {
-            "project_id": p.project_id,
-            "code": p.code,
-            "name": p.name,
-            "description": p.description,
-            "status": p.status,
-            "health_score": p.health_score,
-            "risk_level": p.risk_level,
-            "client_id": p.client_id,
-            "client_name": p.client.company_name if p.client else None,
-            "start_date": p.start_date.isoformat() if p.start_date else None,
-            "target_end_date": p.target_end_date.isoformat() if p.target_end_date else None
-        }
-        if not is_restricted_dev:
-            item["budget_allocated"] = float(p.budget_allocated)
-            item["budget_spent"] = float(p.budget_spent)
-        else:
-            item["budget_allocated"] = "[REDACTED - ROLE RESTRICTED]"
-            item["budget_spent"] = "[REDACTED - ROLE RESTRICTED]"
-        results.append(item)
+@router.get("/tasks")
+def list_tasks(project_id: Optional[int] = None, task_status: Optional[str] = None, assigned_to: Optional[int] = None,
+               mine: bool = False, limit: int = 200, ctx: Ctx = Depends(user_db())):
+    me = ctx.user.get("employee_id")
+    join, name = _assignee(ctx)
+    return rows(ctx.db, f"""SELECT t.task_id, t.project_id, p.code AS project_code, t.title, t.priority::text AS priority, t.status::text AS status,
+                                  t.estimated_hours, t.actual_hours, t.sprint_number, t.deadline, t.assigned_to,
+                                  {name} AS assignee_name
+                             FROM task t JOIN project p ON p.project_id = t.project_id
+                             {join}
+                            WHERE (:p IS NULL OR t.project_id = :p)
+                              AND (:s IS NULL OR t.status = CAST(:s AS task_status_enum))
+                              AND (:a IS NULL OR t.assigned_to = :a)
+                              AND (NOT :mine OR t.assigned_to = :me)
+                            ORDER BY t.deadline LIMIT :lim""", p=project_id, s=task_status, a=assigned_to, mine=mine, me=me, lim=min(limit, 500))
 
-    return results
-
-@router.get("/{project_id}")
-def get_project_detail(
-    project_id: int,
-    current_user: Optional[dict] = Depends(get_current_user),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-14, FR-16, FR-17: View comprehensive project details.
-    FR-05: Redacts budgets for developer_qa.
-    """
-    p = db.query(Project).filter(Project.project_id == project_id).first()
-    if not p:
-        raise HTTPException(status_code=404, detail="Project not found.")
-
-    role = current_user.get("role") if current_user else "ceo_admin"
-    is_restricted_dev = role == "developer_qa"
-
-    # Associated tasks and bugs
-    task_count = db.query(Task).filter(Task.project_id == project_id).count()
-    completed_task_count = db.query(Task).filter(Task.project_id == project_id, Task.status == "completed").count()
-    bug_count = db.query(Bug).filter(Bug.project_id == project_id).count()
-
-    # Associated repository
-    repo_ref = db.query(GithubReference).filter(GithubReference.project_id == project_id).first()
-
-    # Assigned staff
-    assignments = db.query(ProjectAssignment).filter(ProjectAssignment.project_id == project_id).all()
-    assigned_staff = [
-        {
-            "assignment_id": a.assignment_id,
-            "employee_id": a.employee_id,
-            "employee_name": a.employee.full_name if a.employee else "Unknown",
-            "role_in_project": a.assigned_role,
-            "allocation_percentage": float(a.allocation_percentage)
-        }
-        for a in assignments
-    ]
-
-    detail = {
-        "project_id": p.project_id,
-        "code": p.code,
-        "name": p.name,
-        "description": p.description,
-        "status": p.status,
-        "health_score": p.health_score,
-        "risk_level": p.risk_level,
-        "client_id": p.client_id,
-        "client_name": p.client.company_name if p.client else None,
-        "start_date": p.start_date.isoformat() if p.start_date else None,
-        "target_end_date": p.target_end_date.isoformat() if p.target_end_date else None,
-        "repo_url": repo_ref.repo_url if repo_ref else None,
-        "total_tasks": task_count,
-        "completed_tasks": completed_task_count,
-        "open_bugs": bug_count,
-        "assigned_staff": assigned_staff
-    }
-
-    if not is_restricted_dev:
-        detail["budget_allocated"] = float(p.budget_allocated)
-        detail["budget_spent"] = float(p.budget_spent)
-    else:
-        detail["budget_allocated"] = "[REDACTED - ROLE RESTRICTED]"
-        detail["budget_spent"] = "[REDACTED - ROLE RESTRICTED]"
-
-    return detail
-
-@router.post("", status_code=status.HTTP_201_CREATED)
-def create_project(
-    payload: ProjectCreate,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-13, FR-16, FR-17: Create a new project associated with a client.
-    """
-    client = db.query(Client).filter(Client.client_id == payload.client_id).first()
-    if not client:
-        raise HTTPException(status_code=404, detail="Associated client not found.")
-
-    existing_code = db.query(Project).filter(Project.code == payload.code.upper()).first()
-    if existing_code:
-        raise HTTPException(status_code=400, detail=f"Project code '{payload.code}' already in use.")
-
-    project = Project(
-        client_id=payload.client_id,
-        code=payload.code.upper(),
-        name=payload.name,
-        description=payload.description,
-        status=payload.status or "active",
-        budget_allocated=payload.budget_allocated,
-        budget_spent=0.0,
-        health_score=100,
-        risk_level="low",
-        start_date=payload.start_date or datetime.now().date(),
-        target_end_date=payload.target_end_date or (datetime.now().date() + timedelta(days=90))
-    )
-    db.add(project)
-    db.commit()
-    db.refresh(project)
-
-    if payload.repo_url:
-        ref = GithubReference(project_id=project.project_id, repo_url=payload.repo_url)
-        db.add(ref)
-        db.commit()
-
-    return {"status": "created", "project_id": project.project_id, "code": project.code}
-
-@router.put("/{project_id}")
-def update_project(
-    project_id: int,
-    payload: ProjectUpdate,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-15: Update project details, budgets, or milestones.
-    """
-    project = db.query(Project).filter(Project.project_id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found.")
-
-    for field, val in payload.model_dump(exclude_unset=True).items():
-        setattr(project, field, val)
-
-    db.commit()
-    return {"status": "success", "project_id": project_id, "message": "Project updated successfully."}
-
-@router.post("/{project_id}/assignments", status_code=status.HTTP_201_CREATED)
-def assign_employee_to_project(
-    project_id: int,
-    payload: ProjectAssignmentCreate,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-18, FR-19: Assign employee to project with role and allocation percentage.
-    """
-    project = db.query(Project).filter(Project.project_id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found.")
-
-    emp = db.query(Employee).filter(Employee.employee_id == payload.employee_id).first()
-    if not emp:
-        raise HTTPException(status_code=404, detail="Employee not found.")
-
-    assignment = ProjectAssignment(
-        project_id=project_id,
-        employee_id=payload.employee_id,
-        assigned_role=payload.role_in_project,
-        allocation_percentage=payload.allocation_percentage
-    )
-    db.add(assignment)
-    db.commit()
-    db.refresh(assignment)
-
-    return {"status": "assigned", "assignment_id": assignment.assignment_id, "employee": emp.full_name}
-
-@router.get("/{project_id}/assignments")
-def get_project_assignments(project_id: int, db: Session = Depends(get_db)):
-    """
-    FR-19: Maintain and view project assignments and employee roles.
-    """
-    assignments = db.query(ProjectAssignment).filter(ProjectAssignment.project_id == project_id).all()
-    return [
-        {
-            "assignment_id": a.assignment_id,
-            "employee_id": a.employee_id,
-            "name": a.employee.full_name if a.employee else None,
-            "department": a.employee.department if a.employee else None,
-            "role_in_project": a.assigned_role,
-            "allocation_percentage": float(a.allocation_percentage),
-            "assigned_at": a.joined_date.isoformat() if a.joined_date else None
-        }
-        for a in assignments
-    ]
-
-@router.post("/{project_id}/refresh-metrics")
-def refresh_project_metrics(project_id: int, db: Session = Depends(get_db)):
-    """
-    FR-20: Automatically calculate and update project health and status based on task/bug progress.
-    """
-    project = db.query(Project).filter(Project.project_id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found.")
-
-    tasks = db.query(Task).filter(Task.project_id == project_id).all()
-    bugs = db.query(Bug).filter(Bug.project_id == project_id).all()
-
-    total_tasks = len(tasks)
-    completed_tasks = sum(1 for t in tasks if t.status == "completed")
-    critical_bugs = sum(1 for b in bugs if b.severity == "critical" and b.status != "closed")
-
-    task_ratio = (completed_tasks / total_tasks) if total_tasks > 0 else 1.0
-    health = max(0, min(100, int((task_ratio * 100) - (critical_bugs * 15))))
-
-    project.health_score = health
-    if health < 50:
-        project.risk_level = "high"
-    elif health < 75:
-        project.risk_level = "medium"
-    else:
-        project.risk_level = "low"
-
-    if total_tasks > 0 and completed_tasks == total_tasks:
-        project.status = "completed"
-
-    db.commit()
-
-    return {
-        "status": "refreshed",
-        "project_id": project_id,
-        "health_score": project.health_score,
-        "risk_level": project.risk_level,
-        "project_status": project.status
-    }
-
-# --- KANBAN & TASK MANAGEMENT ---
-
-@router.get("/{project_id}/kanban")
-def get_project_kanban(project_id: int, sprint: Optional[int] = None, db: Session = Depends(get_db)):
-    """
-    FR-30, FR-56: Kanban board view grouped by sprint statuses.
-    """
-    query = db.query(Task).filter(Task.project_id == project_id)
-    if sprint:
-        query = query.filter(Task.sprint_number == sprint)
-    tasks = query.all()
-
-    kanban = {"todo": [], "in_progress": [], "review": [], "completed": []}
-    for t in tasks:
-        item = {
-            "task_id": t.task_id,
-            "title": t.title,
-            "description": t.description,
-            "priority": t.priority,
-            "status": t.status,
-            "estimated_hours": float(t.estimated_hours),
-            "actual_hours": float(t.actual_hours),
-            "deadline": t.deadline.isoformat() if t.deadline else None,
-            "assigned_to": t.assigned_to,
-            "assignee_name": t.assignee.full_name if t.assignee else "Unassigned"
-        }
-        if t.status in kanban:
-            kanban[t.status].append(item)
-        else:
-            kanban["todo"].append(item)
-
-    return kanban
 
 @router.get("/tasks/{task_id}")
-def get_task_detail(task_id: int, db: Session = Depends(get_db)):
-    """
-    FR-26: View task details including assignee and DAG prerequisites.
-    """
-    t = db.query(Task).filter(Task.task_id == task_id).first()
+def task_detail(task_id: int, ctx: Ctx = Depends(user_db())):
+    join, name = _assignee(ctx)
+    t = row(ctx.db, f"""SELECT t.task_id, t.project_id, p.name AS project_name, t.title, t.description, t.priority::text AS priority,
+                              t.status::text AS status, t.estimated_hours, t.actual_hours, t.sprint_number, t.deadline, t.assigned_to,
+                              {name} AS assignee_name
+                         FROM task t JOIN project p ON p.project_id = t.project_id {join}
+                        WHERE t.task_id = :id""", id=task_id)
     if not t:
-        raise HTTPException(status_code=404, detail="Task not found.")
+        raise HTTPException(404, "Task not found.")
+    if ctx.user["role"] == "client":
+        t["prerequisites"], t["prerequisite_details"], t["status_history"] = [], [], []
+        return t
+    deps = rows(ctx.db, """SELECT d.depends_on_task_id AS task_id, x.title, x.status::text AS status FROM task_dependency d
+                             JOIN task x ON x.task_id = d.depends_on_task_id WHERE d.task_id = :id ORDER BY 1""", id=task_id)
+    t["prerequisites"] = [d["task_id"] for d in deps]
+    t["prerequisite_details"] = deps
+    t["status_history"] = rows(ctx.db, """SELECT old_status::text AS old_status, new_status::text AS new_status, changed_by, notes, changed_at
+                                           FROM task_status_history WHERE task_id = :id ORDER BY history_id""", id=task_id)
+    return t
 
-    deps = db.query(TaskDependency).filter(TaskDependency.task_id == task_id).all()
-    prereq_ids = [d.depends_on_task_id for d in deps]
 
-    return {
-        "task_id": t.task_id,
-        "project_id": t.project_id,
-        "project_name": t.project.name if t.project else None,
-        "title": t.title,
-        "description": t.description,
-        "priority": t.priority,
-        "status": t.status,
-        "estimated_hours": float(t.estimated_hours),
-        "actual_hours": float(t.actual_hours),
-        "sprint_number": t.sprint_number,
-        "deadline": t.deadline.isoformat() if t.deadline else None,
-        "assigned_to": t.assigned_to,
-        "assignee_name": t.assignee.full_name if t.assignee else "Unassigned",
-        "prerequisites": prereq_ids
-    }
+@router.post("/tasks", status_code=201)
+def create_task(p: TaskCreate, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    tid = scalar(ctx.db, """INSERT INTO task (project_id, assigned_to, title, description, priority, status, estimated_hours, sprint_number, deadline)
+                            VALUES (:project_id, :assigned_to, :title, :description, :priority, :status, :estimated_hours, :sprint_number, :deadline)
+                            RETURNING task_id""", **p.model_dump())
+    ctx.commit()
+    return {"status": "created", "task_id": tid}
 
-@router.post("/tasks", status_code=status.HTTP_201_CREATED)
-def create_task(
-    payload: TaskCreate,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-25, FR-28, FR-29: Create tasks for projects.
-    FR-31, FR-32: Checks developer workload and prevents assignments exceeding weekly capacity limit.
-    """
-    project = db.query(Project).filter(Project.project_id == payload.project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found.")
 
-    if payload.assigned_to:
-        emp = db.query(Employee).filter(Employee.employee_id == payload.assigned_to).first()
-        if not emp:
-            raise HTTPException(status_code=404, detail="Assigned developer not found.")
+_TASK_FIELDS = {"title", "description", "priority", "status", "assigned_to", "estimated_hours", "sprint_number", "deadline"}
 
-        # FR-31 & FR-32: Workload Check & Enforcement
-        current_allocated = db.query(func.sum(Task.estimated_hours)).filter(
-            Task.assigned_to == payload.assigned_to,
-            Task.status.in_(["todo", "in_progress", "review"])
-        ).scalar() or 0.0
-
-        capacity = float(emp.weekly_capacity_hours or 40.0)
-        new_total = float(current_allocated) + float(payload.estimated_hours)
-
-        if new_total > capacity:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Workload Limit Violation: Assignee '{emp.full_name}' has {float(current_allocated):.1f}h allocated of {capacity:.1f}h weekly capacity. Adding {payload.estimated_hours:.1f}h would reach {new_total:.1f}h (exceeding limit)."
-            )
-
-    new_task = Task(
-        project_id=payload.project_id,
-        title=payload.title,
-        description=payload.description,
-        priority=payload.priority,
-        status=payload.status,
-        estimated_hours=payload.estimated_hours,
-        sprint_number=payload.sprint_number,
-        deadline=payload.deadline,
-        assigned_to=payload.assigned_to
-    )
-    db.add(new_task)
-    db.commit()
-    db.refresh(new_task)
-    return {"status": "created", "task_id": new_task.task_id}
 
 @router.put("/tasks/{task_id}")
-def update_task(
-    task_id: int,
-    payload: TaskUpdate,
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-27, FR-31, FR-32: Update task attributes and re-validate developer capacity limits on re-assignment.
-    """
-    task = db.query(Task).filter(Task.task_id == task_id).first()
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found.")
+def update_task(task_id: int, p: TaskUpdate, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    data = {k: v for k, v in p.model_dump(exclude_unset=True).items() if k in _TASK_FIELDS}
+    if not data:
+        raise HTTPException(400, "Nothing to update.")
+    sets = ", ".join(f"{k} = :{k}" for k in data)           # keys come from the fixed whitelist above
+    n = ctx.db.execute(text(f"UPDATE task SET {sets} WHERE task_id = :id"), {**data, "id": task_id}).rowcount
+    if not n:
+        raise HTTPException(404, "Task not found.")
+    ctx.commit()
+    return {"status": "success", "task_id": task_id, "message": "Task updated."}
 
-    if payload.assigned_to is not None and payload.assigned_to != task.assigned_to:
-        emp = db.query(Employee).filter(Employee.employee_id == payload.assigned_to).first()
-        if not emp:
-            raise HTTPException(status_code=404, detail="Assigned developer not found.")
-
-        current_allocated = db.query(func.sum(Task.estimated_hours)).filter(
-            Task.assigned_to == payload.assigned_to,
-            Task.status.in_(["todo", "in_progress", "review"]),
-            Task.task_id != task_id
-        ).scalar() or 0.0
-
-        est_hours = payload.estimated_hours or task.estimated_hours
-        capacity = float(emp.weekly_capacity_hours or 40.0)
-        new_total = float(current_allocated) + float(est_hours)
-
-        if new_total > capacity:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Workload Limit Violation: Assignee '{emp.full_name}' cannot take task. Would reach {new_total:.1f}h/{capacity:.1f}h limit."
-            )
-        task.assigned_to = payload.assigned_to
-
-    for field, val in payload.model_dump(exclude_unset=True).items():
-        if field != "assigned_to":
-            setattr(task, field, val)
-
-    db.commit()
-    return {"status": "success", "task_id": task_id, "message": "Task updated successfully."}
 
 @router.put("/tasks/{task_id}/status")
-def update_task_status(task_id: int, payload: TaskStatusUpdate, db: Session = Depends(get_db)):
-    """
-    FR-30, FR-73: Validate status transitions and DAG prerequisites.
-    """
-    task = db.query(Task).filter(Task.task_id == task_id).first()
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found.")
+def update_task_status(task_id: int, p: TaskStatusUpdate, ctx: Ctx = Depends(user_db(*STAFF))):
+    """Dependency rules, status history and project-health refresh are all done by triggers."""
+    n = ctx.db.execute(text("UPDATE task SET status = :s WHERE task_id = :id"), {"s": p.status, "id": task_id}).rowcount
+    if not n:
+        raise HTTPException(404, "Task not found (or it is not assigned to you).")
+    ctx.commit()
+    return {"status": "success", "task_id": task_id, "new_status": p.status}
 
-    old_status = task.status
-    new_status = payload.status
 
-    valid_statuses = ["backlog", "todo", "in_progress", "review", "completed"]
-    if new_status not in valid_statuses:
-        raise HTTPException(status_code=400, detail=f"Invalid status '{new_status}'. Allowed: {valid_statuses}")
+@router.post("/tasks/{task_id}/dependencies", status_code=201)
+def add_dependency(task_id: int, p: DependencyCreate, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    ctx.db.execute(text("INSERT INTO task_dependency (task_id, depends_on_task_id) VALUES (:t, :d)"), {"t": task_id, "d": p.depends_on_task_id})
+    ctx.commit()
+    return {"status": "created", "task_id": task_id, "depends_on_task_id": p.depends_on_task_id}
 
-    # DAG Dependency Check (FR-73)
-    if new_status in ("review", "completed") and old_status != new_status:
-        deps = db.query(TaskDependency).filter(TaskDependency.task_id == task_id).all()
-        for d in deps:
-            prereq = db.query(Task).filter(Task.task_id == d.depends_on_task_id).first()
-            if prereq and prereq.status != "completed":
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Dependency Violation: Task #{task_id} cannot transition to '{new_status}' because prerequisite Task #{prereq.task_id} ('{prereq.title}') is '{prereq.status}'."
-                )
 
-    task.status = new_status
-    if new_status == "completed" and (task.actual_hours == 0 or task.actual_hours is None):
-        task.actual_hours = task.estimated_hours
+@router.delete("/tasks/{task_id}/dependencies/{depends_on}")
+def remove_dependency(task_id: int, depends_on: int, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    n = ctx.db.execute(text("DELETE FROM task_dependency WHERE task_id = :t AND depends_on_task_id = :d"), {"t": task_id, "d": depends_on}).rowcount
+    if not n:
+        raise HTTPException(404, "Dependency not found.")
+    ctx.commit()
+    return {"status": "deleted"}
 
-    # Record history (FR-66)
-    history = TaskStatusHistory(
-        task_id=task.task_id,
-        old_status=old_status,
-        new_status=new_status,
-        changed_by="kanban_user",
-        notes=payload.notes or f"Updated status to {new_status}"
-    )
-    db.add(history)
-    db.commit()
 
-    return {"status": "success", "task_id": task_id, "new_status": new_status}
+@router.get("/dependency-graph")
+def dependency_graph(project_id: Optional[int] = None, ctx: Ctx = Depends(user_db(*STAFF))):
+    nodes = rows(ctx.db, """SELECT t.task_id AS id, t.title, t.status::text AS status, t.project_id, COALESCE(e.full_name, 'Unassigned') AS assignee
+                              FROM task t LEFT JOIN employee e ON e.employee_id = t.assigned_to
+                             WHERE (:p IS NULL OR t.project_id = :p) ORDER BY t.task_id""", p=project_id)
+    ids = [n["id"] for n in nodes] or [0]
+    edges = rows(ctx.db, "SELECT task_id AS source_task, depends_on_task_id AS prerequisite FROM task_dependency WHERE task_id = ANY(:ids)", ids=ids)
+    return {"nodes": nodes, "edges": edges}
+
+
+@router.get("/{project_id}")
+def project_detail(project_id: int, ctx: Ctx = Depends(user_db())):
+    p = row(ctx.db, f"""SELECT p.project_id, p.code, p.name, p.description, p.status::text AS status, p.health_score, p.risk_level,
+                              p.client_id, {_client_name_sql(ctx)} AS client_name, p.start_date, p.target_end_date, {_fin_cols(ctx)}
+                         FROM project p WHERE p.project_id = :id""", id=project_id)
+    if not p:
+        raise HTTPException(404, "Project not found.")
+    p = _fin(p, ctx)
+    p["total_tasks"] = scalar(ctx.db, "SELECT COUNT(*) FROM task WHERE project_id = :id", id=project_id)
+    p["completed_tasks"] = scalar(ctx.db, "SELECT COUNT(*) FROM task WHERE project_id = :id AND status = 'completed'", id=project_id)
+    if ctx.user["role"] != "client":
+        p["open_bugs"] = scalar(ctx.db, "SELECT COUNT(*) FROM bug WHERE project_id = :id AND status NOT IN ('resolved','closed')", id=project_id)
+    if _is_mgr(ctx):
+        p["github_repos"] = [r["github_repo"] for r in rows(ctx.db, """SELECT DISTINCT r.github_repo FROM github_reference r
+                                                                         JOIN bug b ON b.bug_id = r.item_id AND r.reference_type = 'bug'
+                                                                        WHERE b.project_id = :id""", id=project_id)]
+    if ctx.user["role"] != "client":
+        p["assigned_staff"] = rows(ctx.db, """SELECT a.assignment_id, a.employee_id, e.full_name AS employee_name, a.assigned_role AS role_in_project,
+                                                     a.allocation_percentage FROM project_assignment a JOIN employee e ON e.employee_id = a.employee_id
+                                               WHERE a.project_id = :id ORDER BY a.assignment_id""", id=project_id)
+    return p
+
+
+@router.post("", status_code=201)
+def create_project(p: ProjectCreate, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    pid = scalar(ctx.db, """INSERT INTO project (client_id, code, name, description, status, budget_allocated, start_date, target_end_date)
+                            VALUES (:client_id, upper(:code), :name, :description, :status, :budget_allocated,
+                                    COALESCE(:start_date, CURRENT_DATE), COALESCE(:target_end_date, CURRENT_DATE + 90)) RETURNING project_id""",
+                 **p.model_dump())
+    ctx.commit()
+    return {"status": "created", "project_id": pid, "code": p.code.upper()}
+
+
+@router.put("/{project_id}")
+def update_project(project_id: int, p: ProjectUpdate, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    data = p.model_dump(exclude_unset=True)
+    if not data:
+        raise HTTPException(400, "Nothing to update.")
+    sets = ", ".join(f"{k} = :{k}" for k in data)           # pydantic model fields only
+    n = ctx.db.execute(text(f"UPDATE project SET {sets} WHERE project_id = :id"), {**data, "id": project_id}).rowcount
+    if not n:
+        raise HTTPException(404, "Project not found.")
+    ctx.commit()
+    return {"status": "success", "project_id": project_id, "message": "Project updated."}
+
+
+@router.get("/{project_id}/assignments")
+def project_assignments(project_id: int, ctx: Ctx = Depends(user_db(*STAFF))):
+    return rows(ctx.db, """SELECT a.assignment_id, a.employee_id, e.full_name AS name, e.department, a.assigned_role AS role_in_project,
+                                  a.allocation_percentage, a.joined_date AS assigned_at
+                             FROM project_assignment a JOIN employee e ON e.employee_id = a.employee_id
+                            WHERE a.project_id = :id ORDER BY a.assignment_id""", id=project_id)
+
+
+@router.post("/{project_id}/assignments", status_code=201)
+def assign_employee(project_id: int, p: ProjectAssignmentCreate, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    aid = scalar(ctx.db, """INSERT INTO project_assignment (project_id, employee_id, assigned_role, allocation_percentage)
+                            VALUES (:p, :e, :r, :a) RETURNING assignment_id""",
+                 p=project_id, e=p.employee_id, r=p.role_in_project, a=p.allocation_percentage)
+    ctx.commit()
+    return {"status": "assigned", "assignment_id": aid}
+
+
+@router.post("/{project_id}/refresh-metrics")
+def refresh_metrics(project_id: int, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    r = row(ctx.db, "CALL sp_refresh_project_metrics(:id, NULL::numeric, NULL::int)", id=project_id)
+    ctx.commit()
+    p = row(ctx.db, "SELECT health_score, risk_level, status::text AS status FROM project WHERE project_id = :id", id=project_id)
+    return {"status": "refreshed", "project_id": project_id, "burndown_percentage": float(r["p_burndown"]), "risk_score": r["p_risk_score"],
+            "health_score": p["health_score"], "risk_level": p["risk_level"], "project_status": p["status"]}
+
+
+@router.get("/{project_id}/kanban")
+def kanban(project_id: int, sprint: Optional[int] = None, ctx: Ctx = Depends(user_db())):
+    join, name = _assignee(ctx)
+    blocked = ("(SELECT COUNT(*) FROM task_dependency d JOIN task x ON x.task_id = d.depends_on_task_id WHERE d.task_id = t.task_id AND x.status <> 'completed')"
+               if ctx.user["role"] != "client" else "0")
+    tasks = rows(ctx.db, f"""SELECT t.task_id, t.title, t.description, t.priority::text AS priority, t.status::text AS status, t.estimated_hours,
+                                   t.actual_hours, t.deadline, t.assigned_to, t.sprint_number, {name} AS assignee_name,
+                                   {blocked} AS blocked_by
+                              FROM task t {join}
+                             WHERE t.project_id = :p AND (:s IS NULL OR t.sprint_number = :s) ORDER BY t.deadline""", p=project_id, s=sprint)
+    board = {k: [] for k in ("backlog", "todo", "in_progress", "review", "completed", "blocked")}
+    for t in tasks:
+        board[t["status"]].append(t)
+    return board
+
+
+@router.get("/{project_id}/forecast")
+def forecast(project_id: int, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    f = row(ctx.db, "SELECT * FROM fn_forecast_project(:id)", id=project_id)
+    if not f:
+        raise HTTPException(404, "Project not found.")
+    return f
+
+
+@router.get("/{project_id}/weekly-report")
+def weekly_report(project_id: int, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    """The weekly client progress report (3-4 hours by hand before NexusCore) generated by one SQL function."""
+    rep = scalar(ctx.db, "SELECT fn_weekly_progress_report(:id)", id=project_id)
+    if not rep:
+        raise HTTPException(404, "Project not found.")
+    return rep

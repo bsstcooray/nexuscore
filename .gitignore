@@ -1,34 +1,20 @@
-# Python
+# secrets & local config
+.env
+# python
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
+*.pyc
 .venv/
-ENV/
-*.egg-info/
 .pytest_cache/
-.coverage
-htmlcov/
-
-# Node.js
-node_modules/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-package-lock.json.bak
-
-# Local Database & Logs
+# databases & backups
 *.db
 *.sqlite3
-*.log
-
-# OS & Editor
-.DS_Store
-Thumbs.db
+ops/backups/*
+!ops/backups/.gitkeep
+# node
+node_modules/
+frontend/tests/node_modules/
+# editor / OS
 .vscode/
 .idea/
-*.swp
-*.swo
+.DS_Store
+ops/backups/_test/

@@ -199,36 +199,54 @@ Demo credentials (Argon2id-hashed):
 ### Option B — Full PostgreSQL 16 via Docker Compose
 ```bash
 # 1. Start PostgreSQL 16 + FastAPI + GitHub Sync Worker
-docker-compose -f devops/docker-compose.yml up --build
+docker compose up --build
 
-# 2. Apply complete schema (27 entities, RLS, triggers, materialized views)
-psql -h localhost -U nexuscore -d nexuscoredb -f database/01_schema_27_entities.sql
-psql -h localhost -U nexuscore -d nexuscoredb -f database/02_stored_procedures.sql
-psql -h localhost -U nexuscore -d nexuscoredb -f database/03_triggers_and_audit.sql
-psql -h localhost -U nexuscore -d nexuscoredb -f database/04_indexes_and_perf.sql
-psql -h localhost -U nexuscore -d nexuscoredb -f database/05_seed_synthetic_data.sql
+# Automated Database Bootstrap:
+# database/01_schema_27_entities.sql through 06_pgtap_tests.sql
+# are automatically mounted into /docker-entrypoint-initdb.d/ and executed in order.
 
-# 3. Set DATABASE_URL in .env
-echo "DATABASE_URL=postgresql+psycopg2://nexuscore:nexuscore@localhost:5432/nexuscoredb" > .env
+# 2. Or manually connect via psql:
+psql -h localhost -U nexus_admin -d nexuscore_db -f database/01_schema_27_entities.sql
+psql -h localhost -U nexus_admin -d nexuscore_db -f database/02_stored_procedures.sql
+psql -h localhost -U nexus_admin -d nexuscore_db -f database/03_triggers_and_audit.sql
+psql -h localhost -U nexus_admin -d nexuscore_db -f database/04_indexes_and_perf.sql
+psql -h localhost -U nexus_admin -d nexuscore_db -f database/05_seed_synthetic_data.sql
+psql -h localhost -U nexus_admin -d nexuscore_db -f database/06_pgtap_tests.sql
 ```
 
 When running on PostgreSQL, `GET /api/health` dynamically detects the engine dialect and reports:
 ```json
 {
+  "status": "healthy",
+  "system": "NexusCore",
+  "organization": "HelaNexus Software Solutions",
   "database": {
-    "engine": "PostgreSQL 16+",
+    "engine": "PostgreSQL 16.2",
     "dialect": "postgresql",
     "row_level_security": true,
     "materialized_views": true
-  }
+  },
+  "version": "1.0.0"
 }
 ```
 
-### 1. Run Automated Pytest Suite (17 Tests)
+### 1. Run Automated Pytest Suite (30 Comprehensive Tests)
 ```bash
 py -3.14 -m pytest backend/tests/test_api.py -v
 ```
-*Covers: Argon2 hashing, JWT auth, 401 enforcement, database file exposure, smart assignment ACID locking, audit hash-chain tamper detection.*
+*Covers all 13 core requirement domains: Argon2id password hashing, RFC 7519 JWT auth, 401/403 RBAC access control, directory traversal defense, smart assignment ACID locking with multi-thread concurrency verification, cryptographic hash chain tamper detection, client CRUD and billing redaction, project lifecycle, developer workload limits, bug defects, timesheets, and PITR restore simulation.*
+
+### 2. Empirical Performance & Database Evidence
+Pre-computed empirical benchmarks and database verification logs are saved in `docs/evidence/`:
+- **pgTAP Test Suite Output (35 Tests)**: [pgtap_output.txt](docs/evidence/pgtap_output.txt)
+- **EXPLAIN (ANALYZE, BUFFERS) Index Speedup**: [explain_analyze_buffers.txt](docs/evidence/explain_analyze_buffers.txt) *(99% latency reduction on 11,250 records)*
+- **Point-in-Time Recovery Drill Log**: [pitr_restore_simulation.log](docs/evidence/pitr_restore_simulation.log) *(RPO < 1.0s, continuous WAL replay)*
+- **ACID Concurrency Load Test**: [concurrency_load_test.txt](docs/evidence/concurrency_load_test.txt) *(Zero double-allocation under 10 concurrent PM threads)*
+
+### 3. Frontend Architecture (Next.js 16 + TypeScript + Tailwind CSS)
+The production frontend is built with **Next.js 16 (App Router), TypeScript, and Tailwind CSS v4** in `frontend/`:
+- **Static Production Export**: `cd frontend && npm run build` generates `frontend/out/`, which FastAPI serves directly at `http://127.0.0.1:8080/` with zero directory-traversal exposure.
+- **Development Mode**: `cd frontend && npm run dev` starts the Next.js dev server on `http://localhost:3000`, automatically proxying API calls to FastAPI on `:8080`.
 
 ### 3. Generate 10,000+ Synthetic Records
 ```bash

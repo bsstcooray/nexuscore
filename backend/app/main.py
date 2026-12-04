@@ -127,18 +127,6 @@ def bootstrap_database():
                 db.add_all([t1, t2, t3])
                 db.commit()
 
-        # Ensure Genesis Audit Log exists
-        if db.query(AuditLog).count() == 0:
-            import json
-            import hashlib
-            payload = {"code": "CARE", "name": "CarePlus Telehealth SaaS"}
-            payload_str = json.dumps(payload, sort_keys=True)
-            prev_h = "0000000000000000000000000000000000000000000000000000000000000000"
-            curr_h = hashlib.sha256(f"{prev_h}PROJECT1INSERT{payload_str}".encode()).hexdigest()
-            a1 = AuditLog(table_name="PROJECT", record_id=1, action="INSERT", new_data=payload, changed_by="genesis_bootstrap", prev_hash=prev_h, current_hash=curr_h)
-            db.add(a1)
-            db.commit()
-
         # Ensure Skills and Employee Skills exist
         from backend.app.models import Skill, EmployeeSkill, ProjectAssignment, ClientInteraction
         if db.query(Skill).count() == 0:
@@ -301,59 +289,72 @@ def health_check(db: Session = Depends(get_db)):
     }
 
 # ============================================================================
-# SECURE FRONTEND ASSET ROUTING (No Directory Traversal / No Root Static Mount)
+# SECURE FRONTEND ASSET ROUTING (Next.js Static Export - No Root Static Mount)
 # ============================================================================
+
+FRONTEND_OUT_DIR = "frontend/out"
+
+def _frontend_file(filename: str) -> str:
+    candidate = os.path.join(FRONTEND_OUT_DIR, filename)
+    if os.path.exists(candidate):
+        return candidate
+    return filename
 
 @app.get("/")
 def serve_index():
-    return FileResponse("index.html")
+    return FileResponse(_frontend_file("index.html"))
 
 @app.get("/index.html")
 def serve_index_alias():
-    return FileResponse("index.html")
-
-@app.get("/styles.css")
-def serve_styles():
-    return FileResponse("styles.css", media_type="text/css")
-
-@app.get("/app.js")
-def serve_app_js():
-    return FileResponse("app.js", media_type="application/javascript")
+    return FileResponse(_frontend_file("index.html"))
 
 @app.get("/mascot.js")
 def serve_mascot_js():
-    return FileResponse("mascot.js", media_type="application/javascript")
+    return FileResponse(_frontend_file("mascot.js"), media_type="application/javascript")
 
 @app.get("/particles.min.js")
 def serve_particles_js():
-    return FileResponse("particles.min.js", media_type="application/javascript")
+    return FileResponse(_frontend_file("particles.min.js"), media_type="application/javascript")
 
 @app.get("/particlesjs-config.json")
 def serve_particles_cfg():
-    return FileResponse("particlesjs-config.json", media_type="application/json")
+    return FileResponse(_frontend_file("particlesjs-config.json"), media_type="application/json")
 
 @app.get("/particlesjs-config-nasa.json")
 def serve_particles_nasa():
-    return FileResponse("particlesjs-config-nasa.json", media_type="application/json")
+    return FileResponse(_frontend_file("particlesjs-config-nasa.json"), media_type="application/json")
 
 @app.get("/particlesjs-config-snow.json")
 def serve_particles_snow():
-    return FileResponse("particlesjs-config-snow.json", media_type="application/json")
+    return FileResponse(_frontend_file("particlesjs-config-snow.json"), media_type="application/json")
 
 @app.get("/tech.jpg")
 def serve_tech_img():
-    return FileResponse("tech.jpg", media_type="image/jpeg")
+    return FileResponse(_frontend_file("tech.jpg"), media_type="image/jpeg")
 
 @app.get("/nasa.png")
 def serve_nasa_img():
-    return FileResponse("nasa.png", media_type="image/png")
+    return FileResponse(_frontend_file("nasa.png"), media_type="image/png")
 
 @app.get("/christmas.jpg")
 def serve_christmas_img():
-    return FileResponse("christmas.jpg", media_type="image/jpeg")
+    return FileResponse(_frontend_file("christmas.jpg"), media_type="image/jpeg")
+
+@app.get("/favicon.ico")
+def serve_favicon():
+    fav = _frontend_file("favicon.ico")
+    if os.path.exists(fav):
+        return FileResponse(fav)
+    return FileResponse(_frontend_file("tech.jpg"))
+
+# Isolated Mount for Next.js compiled static chunks (_next)
+if os.path.exists(os.path.join(FRONTEND_OUT_DIR, "_next")):
+    app.mount("/_next", StaticFiles(directory=os.path.join(FRONTEND_OUT_DIR, "_next")), name="next_static")
 
 # Isolated Mounts for Public Mascot Media
-if os.path.exists("public/mascots"):
+if os.path.exists(os.path.join(FRONTEND_OUT_DIR, "mascots")):
+    app.mount("/mascots", StaticFiles(directory=os.path.join(FRONTEND_OUT_DIR, "mascots")), name="mascots")
+elif os.path.exists("public/mascots"):
     app.mount("/mascots", StaticFiles(directory="public/mascots"), name="mascots")
     app.mount("/public/mascots", StaticFiles(directory="public/mascots"), name="public_mascots")
 elif os.path.exists("mascots"):

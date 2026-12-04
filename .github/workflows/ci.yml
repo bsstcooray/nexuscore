@@ -1,0 +1,48 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      PGPASSWORD: postgres
+      TEST_ADMIN_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/nexuscore_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+
+      - name: PostgreSQL 16 + pgTAP
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16 postgresql-16-pgtap
+          sudo pg_ctlcluster 16 main start || true
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
+
+      - run: pip install -r requirements.txt
+
+      - name: API + security + concurrency tests (pytest)
+        run: python -m pytest -q
+
+      - name: Database tests (pgTAP)
+        run: |
+          sudo -u postgres createdb nexuscore_pgtap
+          ADMIN_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/nexuscore_pgtap python database/setup_db.py --reset --seed
+          psql -h localhost -U postgres -d nexuscore_pgtap -X -q -t -A -f database/tests/pgtap_tests.sql | tee tap.out
+          ! grep -q "^not ok" tap.out
+
+      - name: Frontend syntax + UI smoke (jsdom, real API)
+        run: |
+          for f in frontend/js/*.js; do node --check "$f"; done
+          cd frontend/tests && npm install --silent && cd ../..
+          python scripts/init_env.py
+          sudo -u postgres createdb nexuscore
+          ADMIN_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/nexuscore python database/setup_db.py --reset --seed
+          (python -m uvicorn backend.app.main:app --port 8080 &) ; sleep 6
+          cd frontend/tests
+          node ui_smoke.js kavindu view-overview view-projects view-clients view-bugs view-time-tracking view-smart-assign view-github-sync view-reports view-telemetry view-ai view-security-audit view-backup-admin view-database
+          node ui_smoke.js dilshan view-overview view-projects view-clients view-smart-assign view-github-sync view-reports view-telemetry view-ai
+          node ui_smoke.js bimsari view-projects view-bugs view-time-tracking view-telemetry view-ai
+          node ui_smoke.js client view-projects

@@ -1,176 +1,78 @@
-"""
-NexusCore Reports & Analytics Export Router
-Weekly executive summaries, Materialized View query wrappers, and CSV/JSON data export.
-Implements FR-56, FR-58, FR-59, FR-60.
-"""
-
-from datetime import datetime, timezone
-import io
+"""Dashboards & exports. The heavy lifting is pre-computed by materialized views (05_views.sql)."""
 import csv
+import io
+from datetime import datetime, timezone
 from typing import Optional
-from fastapi import APIRouter, Depends, Query, Response, HTTPException
-from sqlalchemy.orm import Session
-from sqlalchemy import text, func, case
-from backend.app.database import get_db, engine
-from backend.app.models import Project, Task, Bug, Employee, Client, ProjectMetricSnapshot
-from backend.app.security import get_current_user, require_role
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+
+from backend.app.core.database import rows
+from backend.app.core.deps import MANAGERS, STAFF, Ctx, user_db
 
 router = APIRouter(prefix="/api/reports", tags=["Dashboards & Reports"])
 
+_MV = {  # name -> (sql, roles allowed). Roles mirror the GRANTs in 07_security.sql.
+    "sprint-burndown": ("SELECT * FROM mv_sprint_burndown ORDER BY project_id, sprint_number", STAFF),
+    "client-summary": ("SELECT * FROM mv_client_project_summary ORDER BY client_id", ("ceo_admin",)),
+    "delivery-metrics": ("SELECT * FROM mv_delivery_metrics ORDER BY project_id", MANAGERS),
+    "employee-workload": ("SELECT * FROM mv_employee_workload ORDER BY utilization_percentage DESC", MANAGERS),
+    "project-risk": ("SELECT * FROM mv_project_risk ORDER BY risk_score DESC", MANAGERS),
+}
+
+
+def _mv(name: str, ctx: Ctx) -> dict:
+    sql, allowed = _MV[name]
+    if ctx.user["role"] not in allowed:
+        raise HTTPException(403, "Your role is not allowed to read this view.")
+    data = rows(ctx.db, sql)
+    refreshed = data[0]["last_refreshed_at"] if data else None
+    for d in data:
+        d.pop("last_refreshed_at", None)
+    return {"view": name, "records": data, "view_refreshed_at": refreshed.isoformat() if refreshed else None}
+
+
+@router.get("/materialized-views/{name}")
+def materialized_view(name: str, ctx: Ctx = Depends(user_db(*STAFF))):
+    if name not in _MV:
+        raise HTTPException(404, f"Unknown view. Available: {', '.join(_MV)}")
+    return _mv(name, ctx)
+
+
 @router.get("/weekly-progress")
-def get_weekly_project_progress_report(
-    project_id: Optional[int] = None,
-    db: Session = Depends(get_db)
-):
-    """
-    FR-58: Generate weekly project progress reports.
-    Aggregates completed tasks, cycle times, open bugs, and calculated risk scores.
-    """
-    pq = db.query(Project)
-    if project_id:
-        pq = pq.filter(Project.project_id == project_id)
-    projects = pq.all()
+def weekly_progress(project_id: Optional[int] = None, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    data = rows(ctx.db, """SELECT p.project_id, p.code AS project_code, p.name AS project_name, c.company_name AS client_name, p.health_score, p.risk_level,
+                                  COUNT(t.task_id) AS total_tasks, COUNT(*) FILTER (WHERE t.status = 'completed') AS completed_tasks,
+                                  COUNT(*) FILTER (WHERE t.status IN ('in_progress','review')) AS in_progress_tasks,
+                                  COUNT(*) FILTER (WHERE t.status IN ('todo','backlog')) AS todo_tasks,
+                                  round(100.0 * COUNT(*) FILTER (WHERE t.status = 'completed') / NULLIF(COUNT(t.task_id), 0), 1) AS completion_percentage,
+                                  (SELECT COUNT(*) FROM bug b WHERE b.project_id = p.project_id AND b.status NOT IN ('resolved','closed')) AS open_bugs_count,
+                                  (SELECT COUNT(*) FROM bug b WHERE b.project_id = p.project_id AND b.severity = 'critical' AND b.status NOT IN ('resolved','closed')) AS critical_defects,
+                                  p.budget_spent, p.budget_allocated,
+                                  round(100.0 * p.budget_spent / NULLIF(p.budget_allocated, 0), 1) AS budget_utilization_pct
+                             FROM project p JOIN client c ON c.client_id = p.client_id LEFT JOIN task t ON t.project_id = p.project_id
+                            WHERE (:p IS NULL OR p.project_id = :p) GROUP BY p.project_id, c.company_name ORDER BY p.project_id""", p=project_id)
+    return {"report_generated_at": datetime.now(timezone.utc).isoformat(), "total_monitored_projects": len(data), "weekly_summaries": data}
 
-    report_items = []
-    for p in projects:
-        tasks = db.query(Task).filter(Task.project_id == p.project_id).all()
-        total_tasks = len(tasks)
-        completed_tasks = sum(1 for t in tasks if t.status == "completed")
-        in_progress_tasks = sum(1 for t in tasks if t.status in ("in_progress", "review"))
-        todo_tasks = sum(1 for t in tasks if t.status in ("todo", "backlog"))
-
-        open_bugs = db.query(Bug).filter(Bug.project_id == p.project_id, Bug.status != "closed").count()
-        critical_bugs = db.query(Bug).filter(Bug.project_id == p.project_id, Bug.severity == "critical", Bug.status != "closed").count()
-
-        completion_pct = round((completed_tasks / total_tasks * 100.0) if total_tasks > 0 else 0.0, 1)
-
-        report_items.append({
-            "project_id": p.project_id,
-            "project_code": p.code,
-            "project_name": p.name,
-            "client_name": p.client.company_name if p.client else "Internal",
-            "health_score": p.health_score,
-            "risk_level": p.risk_level,
-            "total_tasks": total_tasks,
-            "completed_tasks": completed_tasks,
-            "in_progress_tasks": in_progress_tasks,
-            "todo_tasks": todo_tasks,
-            "completion_percentage": completion_pct,
-            "open_bugs_count": open_bugs,
-            "critical_defects": critical_bugs,
-            "budget_spent": float(p.budget_spent),
-            "budget_allocated": float(p.budget_allocated),
-            "budget_utilization_pct": round((float(p.budget_spent) / float(p.budget_allocated) * 100.0) if float(p.budget_allocated) > 0 else 0.0, 1)
-        })
-
-    return {
-        "report_generated_at": datetime.now(timezone.utc).isoformat(),
-        "total_monitored_projects": len(report_items),
-        "weekly_summaries": report_items
-    }
-
-@router.get("/materialized-views/sprint-burndown")
-def query_mv_sprint_burndown(db: Session = Depends(get_db)):
-    """
-    FR-59: Query sprint burndown analytics generated via PostgreSQL Materialized View `mv_sprint_burndown`.
-    Falls back gracefully to dynamic query on SQLite.
-    """
-    is_postgres = "postgres" in engine.dialect.name
-    if is_postgres:
-        try:
-            result = db.execute(text("SELECT * FROM mv_sprint_burndown")).fetchall()
-            return [dict(r._mapping) for r in result]
-        except Exception:
-            pass
-
-    # Dynamic fallback aggregation simulating mv_sprint_burndown
-    rows = db.query(
-        Task.project_id,
-        Task.sprint_number,
-        func.count(Task.task_id).label("total_tasks"),
-        func.sum(case((Task.status == "completed", 1), else_=0)).label("completed_tasks")
-    ).group_by(Task.project_id, Task.sprint_number).all()
-
-    return [
-        {
-            "project_id": r[0],
-            "sprint_number": r[1] or 1,
-            "total_tasks": r[2],
-            "completed_tasks": r[3],
-            "completion_pct": round((r[3] / r[2] * 100.0) if r[2] > 0 else 0.0, 2)
-        }
-        for r in rows
-    ]
-
-@router.get("/materialized-views/client-summary")
-def query_mv_client_project_summary(db: Session = Depends(get_db)):
-    """
-    FR-59: Query client delivery snapshots generated via Materialized View `mv_client_project_summary`.
-    """
-    is_postgres = "postgres" in engine.dialect.name
-    if is_postgres:
-        try:
-            result = db.execute(text("SELECT * FROM mv_client_project_summary")).fetchall()
-            return [dict(r._mapping) for r in result]
-        except Exception:
-            pass
-
-    # Dynamic fallback aggregation simulating mv_client_project_summary
-    clients = db.query(Client).all()
-    results = []
-    for c in clients:
-        projs = db.query(Project).filter(Project.client_id == c.client_id).all()
-        avg_health = sum(p.health_score for p in projs) / len(projs) if projs else 100.0
-        tot_budget = sum(float(p.budget_allocated) for p in projs)
-        results.append({
-            "client_id": c.client_id,
-            "company_name": c.company_name,
-            "total_projects": len(projs),
-            "avg_health": round(avg_health, 1),
-            "total_contract_value": tot_budget
-        })
-    return results
 
 @router.get("/export")
-def export_reports(
-    report_type: str = Query("weekly-progress", description="Report type: weekly-progress, client-summary, sprint-burndown"),
-    format: str = Query("json", description="Export format: json, csv"),
-    current_user: Optional[dict] = Depends(require_role(["ceo_admin", "project_manager"])),
-    db: Session = Depends(get_db)
-):
-    """
-    FR-60: Allow authorized users to export reports in CSV or JSON format.
-    """
+def export_report(report_type: str = Query("weekly-progress"), format: str = Query("json"), ctx: Ctx = Depends(user_db(*MANAGERS))):
     if report_type == "weekly-progress":
-        data = get_weekly_project_progress_report(db=db)["weekly_summaries"]
-    elif report_type == "client-summary":
-        data = query_mv_client_project_summary(db=db)
-    elif report_type == "sprint-burndown":
-        data = query_mv_sprint_burndown(db=db)
+        data = weekly_progress(None, ctx)["weekly_summaries"]
+    elif report_type in _MV:
+        data = _mv(report_type, ctx)["records"]
     else:
-        raise HTTPException(status_code=400, detail="Invalid report type.")
-
-    if format.lower() == "json":
+        raise HTTPException(400, f"Invalid report type. Choose one of: weekly-progress, {', '.join(_MV)}")
+    fmt = format.lower()
+    if fmt == "json":
         return {"report_type": report_type, "export_format": "json", "data": data}
-
-    elif format.lower() == "csv":
-        if not data:
-            return Response(content="No data available", media_type="text/csv")
-        output = io.StringIO()
-        fieldnames = list(data[0].keys())
-        writer = csv.DictWriter(output, fieldnames=fieldnames)
-        writer.writeheader()
-        for row in data:
-            writer.writerow(row)
-        csv_data = output.getvalue()
-        output.close()
-
-        filename = f"nexuscore_{report_type}_{datetime.now().strftime('%Y%m%d')}.csv"
-        return Response(
-            content=csv_data,
-            media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
-        )
-
-    else:
-        raise HTTPException(status_code=400, detail="Unsupported format. Choose 'json' or 'csv'.")
+    if fmt != "csv":
+        raise HTTPException(400, "Unsupported format. Choose 'json' or 'csv'.")
+    if not data:
+        return Response("No data available", media_type="text/csv")
+    out = io.StringIO()
+    w = csv.DictWriter(out, fieldnames=list(data[0].keys()))
+    w.writeheader()
+    for r in data:
+        w.writerow({k: ("" if v is None else v) for k, v in r.items()})
+    name = f"nexuscore_{report_type}_{datetime.now().strftime('%Y%m%d')}.csv"
+    return Response(out.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{name}"'})

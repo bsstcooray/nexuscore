@@ -1,0 +1,55 @@
+# docker compose up --build          -> http://localhost:8080
+# Needs a .env file:  python scripts/init_env.py   (creates it with random secrets)
+services:
+  db:
+    build: { context: ., dockerfile: docker/db.Dockerfile }
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: nexuscore
+    # WAL archiving ON -> point-in-time recovery is possible (ops/restore_pitr.sh)
+    command: >
+      postgres -c wal_level=replica -c archive_mode=on
+      -c archive_command='test ! -f /backups/wal/%f && cp %p /backups/wal/%f'
+      -c archive_timeout=60 -c shared_preload_libraries=pg_stat_statements
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - backups:/backups
+      - ./ops:/ops:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nexuscore"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    ports: ["5432:5432"]
+
+  setup:                               # one-shot: schema + roles + demo data (idempotent only with --reset on first run)
+    build: .
+    depends_on: { db: { condition: service_healthy } }
+    environment: &appenv
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DEMO_TOOLS: ${DEMO_TOOLS:-true}
+      ADMIN_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/nexuscore
+      DATABASE_URL: postgresql+psycopg2://nexus_app:${APP_DB_PASSWORD:-nexus_app_dev_password}@db:5432/nexuscore
+      BACKUP_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/nexuscore
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-nexus_app_dev_password}
+      SECRET_KEY: ${SECRET_KEY:?run  python scripts/init_env.py  first}
+      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?run  python scripts/init_env.py  first}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      BACKUP_DIR: /backups/logical
+    command: sh -c "python database/setup_db.py --seed || echo 'schema already exists - skipping setup'"
+    volumes: [backups:/backups]
+
+  app:
+    build: .
+    depends_on:
+      setup: { condition: service_completed_successfully }
+    environment: *appenv
+    ports: ["8080:8080"]
+    volumes: [backups:/backups]
+
+volumes:
+  pgdata:
+  backups:

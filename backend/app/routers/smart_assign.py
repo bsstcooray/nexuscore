@@ -1,139 +1,37 @@
-"""
-NexusCore Smart Assignee Engine Router
-In-Database SQL scoring function ranking developers by skills, capacity and deadlines.
-Group AC - CS304.3 Advanced Database Management Systems
-"""
+"""Smart assignment. The scoring function and the locking transaction are both stored in PostgreSQL."""
+from fastapi import APIRouter, Depends, HTTPException, Query
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-from sqlalchemy import func, text
-from backend.app.database import get_db, engine
-from backend.app.models import (
-    Task, Employee, EmployeeSkill, TaskSkill, Skill, AssignmentSuggestion
-)
-from backend.app.schemas import SmartAssignRequest, SmartAssignResponse
+from backend.app.core.database import row, rows, scalar
+from backend.app.core.deps import MANAGERS, Ctx, user_db
+from backend.app.schemas import SmartAssignRequest
 
-router = APIRouter(prefix="/api/smart-assign", tags=["Smart Assignee Recommendation Engine"])
+router = APIRouter(prefix="/api/smart-assign", tags=["Smart Assignment"])
+
 
 @router.get("/candidates")
-def get_ranked_candidates(task_id: int = 1, db: Session = Depends(get_db)):
-    task = db.query(Task).filter(Task.task_id == task_id).first()
-    employees = db.query(Employee).filter(
-        Employee.is_active == True,
-        Employee.department.in_(["engineering", "qa", "devops", "leadership"])
-    ).all()
-
-    # 1. Inspect task required skills
-    task_skills = db.query(TaskSkill).filter(TaskSkill.task_id == task_id).all()
-    required_skill_ids = {ts.skill_id for ts in task_skills}
-
-    candidates = []
-    for emp in employees:
-        # A. Calculate active allocated hours from in-flight tasks
-        active_hours = db.query(func.sum(Task.estimated_hours)).filter(
-            Task.assigned_to == emp.employee_id,
-            Task.status.in_(["todo", "in_progress", "review"])
-        ).scalar() or 0.0
-
-        # Workload capacity score: 100 = full availability, 0 = fully booked
-        weekly_cap = float(emp.weekly_capacity_hours or 40.0)
-        capacity_score = max(0.0, 100.0 - (float(active_hours) / weekly_cap * 100.0))
-        
-        # B. Mathematical Skill Match Ratio
-        emp_skills = db.query(EmployeeSkill).filter(EmployeeSkill.employee_id == emp.employee_id).all()
-        emp_skill_map = {es.skill_id: es for es in emp_skills}
-        
-        if required_skill_ids:
-            matched_count = len(required_skill_ids.intersection(emp_skill_map.keys()))
-            skill_score = round((matched_count / len(required_skill_ids)) * 100.0, 1)
-        else:
-            # Baseline breadth matching based on certified skills
-            skill_score = min(100.0, 40.0 + (len(emp_skills) * 15.0))
-
-        # C. Department & Efficiency Alignment Score
-        dept_alignment = 95.0 if emp.department == "engineering" else 85.0 if emp.department == "qa" else 75.0
-
-        # D. Weighted Total Score (Proposal Section 6 Target Formula):
-        # Weighted Formula: (Skill × 0.45) + (Capacity × 0.35) + (Efficiency/Dept × 0.20)
-        total_score = round((skill_score * 0.45) + (capacity_score * 0.35) + (dept_alignment * 0.20), 1)
-
-        # E. Determine developer's primary verified skill
-        top_skill = "Full Stack Architecture"
-        if emp_skills:
-            best_skill_record = max(emp_skills, key=lambda s: getattr(s, 'proficiency_level', 1) or 1)
-            sk = db.query(Skill).filter(Skill.skill_id == best_skill_record.skill_id).first()
-            if sk:
-                top_skill = sk.name
-        elif emp.designation:
-            top_skill = emp.designation
-
-        candidates.append({
-            "employee_id": emp.employee_id,
-            "name": emp.full_name,
-            "designation": emp.designation,
-            "department": emp.department,
-            "allocated_hours": float(active_hours),
-            "weekly_capacity": weekly_cap,
-            "skill_match_percentage": skill_score,
-            "workload_capacity_percentage": round(capacity_score, 1),
-            "total_score": min(99.0, total_score),
-            "top_skill": top_skill
-        })
-
-    candidates.sort(key=lambda x: x["total_score"], reverse=True)
-    return candidates
-
-@router.post("/allocate", response_model=SmartAssignResponse)
-def allocate_task_smart(payload: SmartAssignRequest, db: Session = Depends(get_db)):
-    """
-    Allocates task using ACID Concurrency Control (SELECT FOR UPDATE)
-    to prevent race conditions between concurrent project manager allocations.
-    """
-    # 1. Apply row-level lock on the target task record
-    task = db.query(Task).filter(Task.task_id == payload.task_id).with_for_update().first()
+def candidates(task_id: int = Query(...), ctx: Ctx = Depends(user_db(*MANAGERS))):
+    task = row(ctx.db, "SELECT task_id, title, estimated_hours, deadline, assigned_to, status::text AS status FROM task WHERE task_id = :id", id=task_id)
     if not task:
-        raise HTTPException(status_code=404, detail="Task not found.")
+        raise HTTPException(404, "Task not found.")
+    ranked = rows(ctx.db, """SELECT employee_id, full_name AS name, designation, department, allocated_hours, weekly_capacity,
+                                    skill_score AS skill_match_percentage, capacity_score AS workload_capacity_percentage,
+                                    deadline_score AS deadline_fit_percentage, total_score, top_skill, rank
+                               FROM fn_rank_candidates(:id) ORDER BY rank""", id=task_id)
+    return {"task": task, "formula": "total = 0.50 x skill fit + 0.30 x free capacity + 0.20 x deadline fit", "candidates": ranked}
 
-    candidates = get_ranked_candidates(task_id=payload.task_id, db=db)
-    if not candidates:
-        raise HTTPException(status_code=400, detail="No active eligible developers available.")
 
-    best = candidates[0]
+@router.post("/allocate")
+def allocate(p: SmartAssignRequest, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    """sp_assign_task_smart locks the task row and the candidate pool (SELECT ... FOR UPDATE), ranks, assigns and logs - atomically."""
+    r = row(ctx.db, "CALL sp_assign_task_smart(:t, :by, NULL::int, NULL::numeric, NULL::text)", t=p.task_id, by=ctx.user["username"])
+    ctx.commit()
+    name = scalar(ctx.db, "SELECT full_name FROM employee WHERE employee_id = :id", id=r["p_assigned_employee_id"]) if r["p_assigned_employee_id"] else None
+    return {"task_id": p.task_id, "assigned_employee_id": r["p_assigned_employee_id"], "assigned_employee_name": name,
+            "match_score": float(r["p_match_score"]) if r["p_match_score"] is not None else None, "message": r["p_status_message"],
+            "already_assigned": (r["p_status_message"] or "").startswith("ALREADY_ASSIGNED")}
 
-    # 2. Lock employee record to update capacity safely
-    emp = db.query(Employee).filter(Employee.employee_id == best["employee_id"]).with_for_update().first()
 
-    # 3. Apply assignment state changes atomically
-    task.assigned_to = best["employee_id"]
-    if task.status == "backlog":
-        task.status = "todo"
-
-    # 4. Cache suggestion in ASSIGNMENT_SUGGESTION table
-    suggestion = db.query(AssignmentSuggestion).filter(
-        AssignmentSuggestion.task_id == task.task_id,
-        AssignmentSuggestion.employee_id == best["employee_id"]
-    ).first()
-
-    if not suggestion:
-        suggestion = AssignmentSuggestion(
-            task_id=task.task_id,
-            employee_id=best["employee_id"],
-            match_score=best["total_score"],
-            skill_fit_score=best["skill_match_percentage"],
-            workload_score=best["workload_capacity_percentage"],
-            ranking=1,
-            recommendation_reason=f"Optimal match selected: {best['skill_match_percentage']}% skill alignment, {best['workload_capacity_percentage']}% available capacity."
-        )
-        db.add(suggestion)
-    else:
-        suggestion.match_score = best["total_score"]
-        suggestion.generated_at = func.now()
-
-    db.commit()
-
-    return SmartAssignResponse(
-        task_id=task.task_id,
-        assigned_employee_id=best["employee_id"],
-        match_score=best["total_score"],
-        message=f"ACID Transaction Committed: Task #{task.task_id} locked via SELECT FOR UPDATE and assigned to {best['name']} ({best['total_score']}% match)."
-    )
+@router.get("/suggestions/{task_id}")
+def stored_suggestions(task_id: int, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    return rows(ctx.db, """SELECT s.ranking, e.full_name, s.match_score, s.skill_fit_score, s.workload_score, s.recommendation_reason, s.generated_at
+                             FROM assignment_suggestion s JOIN employee e ON e.employee_id = s.employee_id WHERE s.task_id = :id ORDER BY s.ranking""", id=task_id)

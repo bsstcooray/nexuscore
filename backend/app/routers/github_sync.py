@@ -1,122 +1,75 @@
 """
-NexusCore GitHub Sync & Staging Queue Router
-Decoupled staging architecture: external webhooks write ONLY to staging buffer.
+GitHub integration.  External payloads are NEVER written to BUG directly:
+    webhook / sync service  ->  GITHUB_STAGING (raw JSONB)  ->  sp_sync_github_staging()  ->  BUG + GITHUB_REFERENCE
+The unauthenticated webhook can only INSERT into staging (that is all the nexus_app role is granted) and must carry a valid HMAC signature.
 """
+import hashlib
+import hmac
+import json
 
-from datetime import datetime, timezone
-from typing import Dict, Any, List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from sqlalchemy import text
 from sqlalchemy.orm import Session
-from backend.app.database import get_db
-from backend.app.models import SyncRun, GithubStaging, Bug, GithubReference, Project
 
-router = APIRouter(prefix="/api/github", tags=["GitHub Staging & Bug Sync"])
+from backend.app.core.config import settings
+from backend.app.core.database import row, rows, scalar
+from backend.app.core.deps import MANAGERS, Ctx, get_db, user_db
+
+router = APIRouter(prefix="/api/github", tags=["GitHub Integration & Staging"])
+
+
+def _verify_signature(body: bytes, signature: str | None) -> None:
+    if not settings.GITHUB_WEBHOOK_SECRET:
+        if settings.IS_PROD:
+            raise HTTPException(503, "GITHUB_WEBHOOK_SECRET is not configured.")
+        return                                   # development: unsigned webhooks accepted so it can be demoed with curl
+    expected = "sha256=" + hmac.new(settings.GITHUB_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    if not signature or not hmac.compare_digest(expected, signature):
+        raise HTTPException(401, "Invalid webhook signature.")
+
+
+@router.post("/webhook", status_code=202)
+async def github_webhook(request: Request, x_hub_signature_256: str | None = Header(None), db: Session = Depends(get_db)):
+    body = await request.body()
+    _verify_signature(body, x_hub_signature_256)
+    try:
+        payload = json.loads(body)
+        issue = payload["issue"]
+        number = int(issue["number"])
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(422, "Payload must contain an 'issue' object with a numeric 'number'.")
+    issue = {**issue, "repository": payload.get("repository") or issue.get("repository") or {}}
+
+    dup = scalar(db, "SELECT 1 FROM github_staging WHERE issue_number = :n AND staging_status = 'pending' AND raw_payload = CAST(:p AS jsonb) LIMIT 1",
+                 n=number, p=json.dumps(issue))
+    if dup:
+        return {"status": "duplicate_ignored", "issue_number": number}
+    run_id = scalar(db, "INSERT INTO sync_run (source, status, items_fetched) VALUES ('github-webhook', 'processing', 1) RETURNING run_id")
+    sid = scalar(db, """INSERT INTO github_staging (run_id, issue_number, title, state, raw_payload)
+                        VALUES (:r, :n, :t, :s, CAST(:p AS jsonb)) RETURNING staging_id""",
+                 r=run_id, n=number, t=str(issue.get("title", ""))[:255], s=str(issue.get("state", "open")).lower(), p=json.dumps(issue))
+    db.commit()
+    return {"status": "staged", "staging_id": sid, "issue_number": number, "next": "POST /api/github/process-staging (or the sync service) validates and upserts it"}
+
 
 @router.get("/staging-queue")
-def list_staging_queue(db: Session = Depends(get_db)):
-    items = db.query(GithubStaging).order_by(GithubStaging.staging_id.desc()).limit(20).all()
-    return [
-        {
-            "staging_id": item.staging_id,
-            "issue_number": item.issue_number,
-            "title": item.title,
-            "state": item.state,
-            "staging_status": item.staging_status,
-            "ingested_at": item.ingested_at.isoformat() if item.ingested_at else None,
-            "validation_error": item.validation_error
-        }
-        for item in items
-    ]
+def staging_queue(staging_status: str | None = None, ctx: Ctx = Depends(user_db(*MANAGERS))):
+    data = rows(ctx.db, """SELECT staging_id, run_id, issue_number, title, state, staging_status::text AS staging_status, validation_error, ingested_at AS received_at,
+                                  (SELECT string_agg(l->>'name', ', ') FROM jsonb_array_elements(CASE WHEN jsonb_typeof(raw_payload->'labels') = 'array'
+                                                                                                      THEN raw_payload->'labels' ELSE '[]'::jsonb END) l) AS labels
+                             FROM github_staging WHERE (:s IS NULL OR staging_status::text = :s) ORDER BY staging_id DESC LIMIT 100""", s=staging_status)
+    return {"total": len(data), "pending": sum(1 for d in data if d["staging_status"] == "pending"), "items": data}
 
-@router.post("/webhook")
-def receive_github_webhook(payload: Dict[str, Any], db: Session = Depends(get_db)):
-    """Receives GitHub Webhook events and buffers them strictly into GITHUB_STAGING."""
-    issue = payload.get("issue")
-    if not issue:
-        return {"status": "ignored", "reason": "No issue payload in webhook."}
-
-    issue_num = issue.get("number", 0)
-
-    # FR-47: Prevent duplicate processing of GitHub events
-    existing_staged = db.query(GithubStaging).filter(
-        GithubStaging.issue_number == issue_num,
-        GithubStaging.staging_status == "pending"
-    ).first()
-    if existing_staged:
-        return {
-            "status": "duplicate_prevented",
-            "staging_id": existing_staged.staging_id,
-            "message": f"FR-47 Enforced: GitHub issue #{issue_num} already pending in staging queue. Duplicate ignored."
-        }
-
-    # Find or create active sync run
-    sync_run = db.query(SyncRun).filter(SyncRun.status == "processing").first()
-    if not sync_run:
-        sync_run = SyncRun(source="github-webhook", status="processing", items_fetched=1)
-        db.add(sync_run)
-        db.commit()
-        db.refresh(sync_run)
-    else:
-        sync_run.items_fetched += 1
-
-    # Buffer into GITHUB_STAGING
-    staging_entry = GithubStaging(
-        run_id=sync_run.run_id,
-        issue_number=issue.get("number", 0),
-        title=issue.get("title", "Untitled Issue"),
-        state=issue.get("state", "open"),
-        raw_payload=payload,
-        staging_status="pending"
-    )
-    db.add(staging_entry)
-    db.commit()
-
-    return {
-        "status": "buffered",
-        "staging_id": staging_entry.staging_id,
-        "message": "Payload securely staged. Main database isolated."
-    }
 
 @router.post("/process-staging")
-def process_staging_queue(db: Session = Depends(get_db)):
-    """Executes single-transaction validation and upsert from staging queue into BUG."""
-    pending_items = db.query(GithubStaging).filter(GithubStaging.staging_status == "pending").all()
-    default_proj = db.query(Project).filter(Project.status == "active").first()
-    proj_id = default_proj.project_id if default_proj else 1
+def process_staging(ctx: Ctx = Depends(user_db(*MANAGERS))):
+    """One stored procedure, one transaction: validate -> map severity/project -> upsert BUG -> link GITHUB_REFERENCE."""
+    r = row(ctx.db, "CALL sp_sync_github_staging(NULL::int, NULL::int, NULL::int)")
+    ctx.commit()
+    return {"status": "processed", "synced": r["p_synced_count"], "rejected": r["p_failed_count"]}
 
-    synced = 0
-    rejected = 0
 
-    for item in pending_items:
-        if not item.title or len(item.title.strip()) == 0:
-            item.staging_status = "rejected"
-            item.validation_error = "Validation Failed: Empty title."
-            rejected += 1
-            continue
-
-        # Upsert Bug
-        bug = db.query(Bug).filter(Bug.github_issue_id == item.issue_number).first()
-        if not bug:
-            bug = Bug(
-                project_id=proj_id,
-                title=item.title,
-                severity="high" if "critical" in item.title.lower() or "deadlock" in item.title.lower() else "medium",
-                status="closed" if item.state == "closed" else "reported",
-                steps_to_reproduce=f"Ingested from GitHub Issue #{item.issue_number}",
-                github_issue_id=item.issue_number,
-                reported_by="github_sync_worker"
-            )
-            db.add(bug)
-        else:
-            bug.title = item.title
-            bug.status = "closed" if item.state == "closed" else bug.status
-
-        item.staging_status = "upserted"
-        synced += 1
-
-    db.commit()
-    return {
-        "status": "completed",
-        "items_synced": synced,
-        "items_rejected": rejected
-    }
+@router.get("/sync-runs")
+def sync_runs(ctx: Ctx = Depends(user_db(*MANAGERS))):
+    return rows(ctx.db, "SELECT run_id, source, status::text AS status, items_fetched, items_synced, items_failed, started_at, completed_at "
+                        "FROM sync_run ORDER BY run_id DESC LIMIT 30")
